@@ -20,18 +20,34 @@ SCHEMA_FILE = Path(__file__).with_name("schema.desc")
 PACKAGE = "sc.game.telemetry.v1"
 SERVICE = f"{PACKAGE}.GameTelemetryService"
 STREAM_METHOD = f"/{SERVICE}/TelemetryStream"
+TRIGGER_METHOD = f"/{SERVICE}/TriggerGameAction"
+
+
+@lru_cache(maxsize=1)
+def _pool() -> descriptor_pool.DescriptorPool:
+    files = descriptor_pb2.FileDescriptorSet.FromString(SCHEMA_FILE.read_bytes())
+    pool = descriptor_pool.DescriptorPool()
+    for file_proto in files.file:
+        pool.AddSerializedFile(file_proto.SerializeToString())
+    return pool
+
+
+def _classes(request: str, response: str) -> tuple[type, type]:
+    pool = _pool()
+    return (message_factory.GetMessageClass(pool.FindMessageTypeByName(f"{PACKAGE}.{request}")),
+            message_factory.GetMessageClass(pool.FindMessageTypeByName(f"{PACKAGE}.{response}")))
 
 
 @lru_cache(maxsize=1)
 def message_classes() -> tuple[type, type]:
     """(TelemetryStreamRequest, TelemetryStreamResponse)."""
-    files = descriptor_pb2.FileDescriptorSet.FromString(SCHEMA_FILE.read_bytes())
-    pool = descriptor_pool.DescriptorPool()
-    for file_proto in files.file:
-        pool.AddSerializedFile(file_proto.SerializeToString())
-    request = pool.FindMessageTypeByName(f"{PACKAGE}.TelemetryStreamRequest")
-    response = pool.FindMessageTypeByName(f"{PACKAGE}.TelemetryStreamResponse")
-    return message_factory.GetMessageClass(request), message_factory.GetMessageClass(response)
+    return _classes("TelemetryStreamRequest", "TelemetryStreamResponse")
+
+
+@lru_cache(maxsize=1)
+def action_classes() -> tuple[type, type]:
+    """(TriggerGameActionRequest, TriggerGameActionResponse), Star Citizen 5.0."""
+    return _classes("TriggerGameActionRequest", "TriggerGameActionResponse")
 
 
 def to_dict(message) -> dict:

@@ -16,6 +16,7 @@ from api.interface import CommandConfig, CommandKeyboardConfig, WingmanConfig
 from services.audio_library import AudioLibrary
 from services.name_match import without_name, words_of
 from services.printr import Printr
+from services.sc_telemetry import actions as sc_actions
 
 printr = Printr()
 
@@ -327,7 +328,17 @@ class CommandExecutor:
             return any(token.startswith("num ") for token in tokens)
 
         try:
+            # Star Citizen 5.0: the game's own action where the command has one and the game takes it.
+            game_action = sc_actions.action_for_command(command.name)
+            if game_action and await sc_actions.trigger(game_action):
+                return collected
+
             for action in command.actions:
+                step_action = action.keyboard and sc_actions.action_for_step(
+                    command.name, action.keyboard.hotkey, action.keyboard.hold
+                )
+                if step_action and await sc_actions.trigger(step_action):
+                    continue
                 if action.keyboard and _plays_by_strokes(action.keyboard):
                     _play_strokes(action.keyboard)
                 elif action.keyboard:

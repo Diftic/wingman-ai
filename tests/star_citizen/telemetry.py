@@ -16,7 +16,7 @@ import grpc
 from google.protobuf.json_format import ParseDict
 
 from services.sc_telemetry.handler import Handler
-from services.sc_telemetry.schema import SERVICE, message_classes
+from services.sc_telemetry.schema import SERVICE, action_classes, message_classes
 
 FIXTURES = path.join(path.dirname(__file__), "sc_telemetry_fixtures")
 FLOAT_MAX = 3.4028234663852886e38
@@ -59,11 +59,14 @@ class FakeGame:
     """A game on a free local port. It streams what `send` gets to every caller and keeps the stream open in
     between, like the game in its menus, until `close_stream` or `stop`. With `telemetry=False` it answers like a
     game without the service (a patch that renamed it). With a `passphrase` it refuses every call that does not
-    bring it, as Star Citizen 5.0 does; `refused` counts those."""
+    bring it, as Star Citizen 5.0 does; `refused` counts those. It takes actions as 5.0 does: `actions` lists
+    the names that came, `action_status` maps a name to the status it answers (OK without an entry)."""
 
     def __init__(self, telemetry: bool = True, passphrase: str | None = None) -> None:
         self.passphrase = passphrase
         self.refused = 0
+        self.actions: list[str] = []
+        self.action_status: dict[str, str] = {}
         self._frames: list[dict] = []
         self._new = threading.Condition()
         self._closed = False
@@ -71,7 +74,11 @@ class FakeGame:
         self.server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
         if telemetry:
             request_cls, _ = message_classes()
+            action_request_cls, _ = action_classes()
             handler = grpc.method_handlers_generic_handler(SERVICE, {
+                "TriggerGameAction": grpc.unary_unary_rpc_method_handler(
+                    self._action, request_deserializer=action_request_cls.FromString,
+                    response_serializer=lambda message: message.SerializeToString()),
                 "TelemetryStream": grpc.unary_stream_rpc_method_handler(
                     self._stream, request_deserializer=request_cls.FromString,
                     response_serializer=lambda message: message.SerializeToString())})
@@ -94,13 +101,23 @@ class FakeGame:
         self.close_stream()
         self.server.stop(0)
 
-    def _stream(self, request, context):
-        self.calls += 1
+    def _check(self, context) -> None:
         if self.passphrase is not None:
             sent = dict(context.invocation_metadata()).get("authorization")
             if sent != f"Bearer {self.passphrase}":
                 self.refused += 1
                 context.abort(grpc.StatusCode.UNAUTHENTICATED, "Missing or wrong telemetry passphrase.")
+
+    def _action(self, request, context):
+        self._check(context)
+        self.actions.append(request.action_name)
+        _, response_cls = action_classes()
+        status = self.action_status.get(request.action_name, "OK")
+        return response_cls(status=f"TRIGGER_GAME_ACTION_STATUS_{status}")
+
+    def _stream(self, request, context):
+        self.calls += 1
+        self._check(context)
         with self._new:
             sent = len(self._frames)  # a new caller gets what comes from now on
         while context.is_active():

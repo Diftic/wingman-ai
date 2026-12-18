@@ -158,6 +158,11 @@ class ScTelemetryService:
     def running(self) -> bool:
         return self._reader is not None
 
+    @property
+    def game_path(self) -> str:
+        """The Star Citizen folder from the settings."""
+        return self._game_path
+
     async def apply_settings(self, enabled: bool, game_path: str) -> None:
         """Start or stop to match the settings, and set the game's switch on Windows."""
         async with self._switching:
