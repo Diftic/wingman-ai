@@ -594,10 +594,11 @@ class ScGameEvents(Skill):
         state = source.state()
         if state is None:
             return telemetry.not_live(source.status.state.value)
-        if topic == "pilot":
-            return telemetry.player_summary(state)
         log = self.wingman.sc_gamelog
         log_state = (log.state() if log.available else None) or {}
+        if topic == "pilot":
+            # The place and the contract are in the overview and the missions; here only without the log.
+            return telemetry.player_summary(state, log_answers=bool(log_state))
         return telemetry.ship_summary(state, _literal(log_state.get("ship") or ""))
 
     # Everything below comes from the game log, so it goes through _literal

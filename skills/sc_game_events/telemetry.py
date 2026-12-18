@@ -42,7 +42,11 @@ SWITCHES: dict[str, tuple[str, tuple[str, ...]]] = {
     "tm_intoxicated": (BODY, ("intoxicated",)),
     "tm_wallet": (WALLET, ("uec_changed",)),
 }
-"""Off by default (default_config.yaml): the body-needs group, and landing gear and quantum mode, which come on every
+"""One source per moment. An event here must not be one the game log reports too (zones, the jurisdiction,
+missions and objectives, CrimeStat, the quantum route and calibration are the log's, so the telemetry has no event
+for them, though 5.0 sends the data); what both do report is in SOURCES below, where one of them is picked.
+
+Off by default (default_config.yaml): the body-needs group, and landing gear and quantum mode, which come on every
 flight. Flight and wallet stay on: the quantum arrival and money pick a source, and the picked one speaks even while
 its switch is off, so turning them off would silence the game log's line too."""
 
@@ -294,7 +298,8 @@ def _ship_5(vehicle: dict) -> list[str]:
 
 
 def _place_lines(player: dict) -> list[str]:
-    """The place and the tracked contract (5.0). Names come from the game: bounded like the log's."""
+    """The place and the tracked contract (5.0). Names come from the game: bounded like the log's. The game
+    log knows both too (the overview and the missions), and better: only for when it cannot answer."""
     lines = []
     place = player.get("location")
     if place and place["names"]:
@@ -309,7 +314,7 @@ def _place_lines(player: dict) -> list[str]:
     return lines
 
 
-def player_summary(state: dict) -> str:
+def player_summary(state: dict, log_answers: bool = False) -> str:
     player = state.get("player")
     if not player:
         return "No player telemetry yet (it starts once the player has spawned)."
@@ -329,5 +334,6 @@ def player_summary(state: dict) -> str:
                      + ("breathable" if player["breathable"] else "NOT breathable")
                      + f", gravity {player['gravity']:.1f} g.")
     lines.append(f"Wallet {player['uec_balance']:,} aUEC.")
-    lines += _place_lines(player)
+    if not log_answers:  # one source per fact: place, zones and missions are the game log's
+        lines += _place_lines(player)
     return "\n".join(lines)

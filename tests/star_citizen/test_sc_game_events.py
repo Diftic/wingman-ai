@@ -690,6 +690,36 @@ def test_the_tool_answers_about_the_ship_and_the_pilot():
     assert "telemetry" not in answer.lower() and "settings" not in answer
 
 
+def test_the_place_and_the_contract_come_from_one_source_only():
+    """Star Citizen 5.0 sends the place, the zone and the tracked contract; the game log has them too."""
+    handler, _, _ = replay(load_frames("quantum_jump_5_0_2026-12-18.jsonl"))
+    wingman = FakeWingman()
+    _sources(wingman, state=handler.state)
+    skill = _skill(wingman)
+
+    wingman.sc_gamelog.state = lambda: {"location_name": "Keeger Belt", "system": "Nyx"}
+    with_log = asyncio.run(skill.star_citizen_status("pilot"))
+    assert "Wallet" in with_log
+    assert "Place:" not in with_log and "contract" not in with_log and "urisdiction" not in with_log
+
+    wingman.sc_gamelog.state = lambda: None  # the log reader is off or has read nothing yet
+    without_log = asyncio.run(skill.star_citizen_status("pilot"))
+    assert "Place: Nyx, Nyx System; jurisdiction Ungoverned" in without_log
+    assert "Locate Missing Person" in without_log
+
+
+def test_no_telemetry_event_repeats_what_the_game_log_reports():
+    """Every moment both sources report has one picked source; nothing else of the log's is a telemetry event."""
+    from services.sc_telemetry.events import BY_ID
+    from skills.sc_game_events import telemetry
+
+    picked = set().union(*(events for _, _, events in telemetry.SOURCES.values()))
+    log_owned = ("armistice", "jurisdiction", "crime", "contract", "mission", "objective", "monitored", "route",
+                 "calibrat", "location", "injur")
+    for event_id in set(BY_ID) - picked:
+        assert not any(word in event_id for word in log_owned), event_id
+
+
 def test_the_star_system_reads_as_a_system_not_a_ship():
     # "Left: Upper Platform (Stanton)" became "exited the Stanton", and every later line flew the Stanton.
     from skills.sc_game_events.main import ScGameEvents
