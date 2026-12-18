@@ -708,6 +708,19 @@ def test_the_place_and_the_contract_come_from_one_source_only():
     assert "Locate Missing Person" in without_log
 
 
+def test_a_spooled_drive_is_not_reported_as_idle():
+    """The game's state stays "idle" from switching to navigation mode until the jump starts."""
+    from skills.sc_game_events import telemetry
+
+    said = []
+    for _, state in replay(load_frames("quantum_jump_5_0_2026-12-18.jsonl"))[2]:
+        line = next((line for line in telemetry.ship_summary(state).splitlines() if "uantum" in line), "")
+        phase = next((phase for phase in ("spooling up", "calibrating", "ready to jump", "arrival in") if phase in line), None)
+        if phase and (not said or said[-1] != phase):
+            said.append(phase)
+    assert said[:4] == ["spooling up", "calibrating", "ready to jump", "arrival in"]
+
+
 def test_no_telemetry_event_repeats_what_the_game_log_reports():
     """Every moment both sources report has one picked source; nothing else of the log's is a telemetry event."""
     from services.sc_telemetry.events import BY_ID

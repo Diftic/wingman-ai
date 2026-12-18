@@ -287,6 +287,8 @@ def _ship_5(vehicle: dict) -> list[str]:
         to = f" to {_literal(quantum['destination'])}" if quantum["destination"] else ""
         distance = f", {quantum['distance_m'] / 1000:,.0f} km left" if quantum["distance_m"] is not None else ""
         parts.append(f"quantum travel{to}: arrival in {quantum['eta_s']:.0f} s{distance}")
+    elif quantum and quantum["state"] == "idle":
+        parts.append(_quantum_readiness(quantum))
     elif quantum and quantum["state"] not in ("unspecified", "off"):
         parts.append(f"quantum drive {quantum['state']}")
     doors = vehicle.get("doors")
@@ -295,6 +297,20 @@ def _ship_5(vehicle: dict) -> list[str]:
     if parts:
         lines.append("; ".join(parts).capitalize() + ".")
     return lines
+
+
+def _quantum_readiness(quantum: dict) -> str:
+    """The game calls the drive "idle" all the way from switched on to ready to jump; the spool and the
+    calibration say how far it is. Read as "idle, nothing spooled", a spooled drive was reported as not ready
+    (live test 2026-12-18). The destination is never sent, so nothing may be said about it."""
+    if quantum["spool"] < 0.995:
+        return f"quantum drive spooling up, {quantum['spool'] * 100:.0f}%"
+    if quantum["calibration"] >= 0.995:
+        return "quantum drive spooled and calibrated: ready to jump (the destination is not in the telemetry)"
+    if quantum["calibration"] > 0:
+        return f"quantum drive spooled, calibrating the route, {quantum['calibration'] * 100:.0f}%"
+    return ("quantum drive spooled; no route calibrated yet (whether a destination is set is not in the "
+            "telemetry)")
 
 
 def _place_lines(player: dict) -> list[str]:

@@ -45,6 +45,7 @@ COMMAND_ACTIONS: dict[str, str] = {
     "request landing permission": "v_atc_request",
     "request departure": "v_atc_request",
     "toggle quantum or navigation or scm or master mode": "v_master_mode_cycle",
+    "initiate quantum jump": "v_toggle_qdrive_engagement",  # the template holds the left mouse button for it
     "ping area for resources and vehicles": "v_invoke_ping",
     "switch mining laser": "v_toggle_mining_laser_type",
     "toggle weapon gimbals": "v_weapon_gimbals_state_toggle",
