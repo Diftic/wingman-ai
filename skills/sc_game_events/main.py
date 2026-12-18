@@ -355,7 +355,9 @@ class ScGameEvents(Skill):
         text = telemetry.report(event)
         if event.type in ONCE_PER_SHIP and (ship := self._ship_key()):
             self._telling[text] = (event.type, ship)
-        self._queue([text], group, now, lead=event.type in LEAD_EVENTS)
+        # A critical event (Core's category: the ship or the user is in danger) is said before what waits.
+        critical = getattr(event, "category", "") == "critical"
+        self._queue([text], group, now, lead=critical or event.type in LEAD_EVENTS)
 
     def _keep_telemetry(self, event, now: float) -> None:
         """For the status tool, whatever the switches say; once per cooldown,

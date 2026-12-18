@@ -1,8 +1,10 @@
 """The telemetry message classes, built at runtime from the bundled schema.
 
-`schema.desc` is the serialized FileDescriptorSet of `sc_telemetry.proto` (rebuild it with
-`python -m grpc_tools.protoc -Iservices/sc_telemetry --descriptor_set_out=services/sc_telemetry/schema.desc
-services/sc_telemetry/sc_telemetry.proto`).
+`schema.desc` is a serialized FileDescriptorSet: the game's own two descriptor files (types.proto and api.proto of
+Star Citizen 5.0), as they are embedded in StarCitizen.exe. `sc_telemetry.proto` is the same schema printed as one
+readable file. A set built from that file works as well (`python -m grpc_tools.protoc -Iservices/sc_telemetry
+--descriptor_set_out=services/sc_telemetry/schema.desc services/sc_telemetry/sc_telemetry.proto`). The 5.0 schema
+reads a 4.10 game too: 5.0 only added fields.
 Building the classes from it, instead of shipping generated `_pb2` modules, keeps the service independent of the
 protobuf version Wingman happens to have: generated code refuses to load on a runtime version mismatch.
 The classes live in their own descriptor pool, so they never clash with another library's messages.

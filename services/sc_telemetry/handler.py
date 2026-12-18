@@ -3,6 +3,10 @@
 It applies the quirk rules from the field-test report once, so no skill has to repeat them:
 heading only inside a planet frame and outside jumps, EVA flicker smoothed, settings and lights debounced, death
 from health alone, countermeasure burst size learnt, a new vehicle starts a fresh silent baseline.
+
+Star Citizen 5.0 sends the quantum drive's own state, so a jump is read from it where it is there; the warning
+lights are only the fallback for an older game (in 5.0 THR is nominal for most of a jump). The tracked contract
+comes only in the frame where it changes and is kept here.
 """
 from __future__ import annotations
 
@@ -28,6 +32,10 @@ EXHAUSTED_WINDOW_S = 10.0
 """Measured sprint (2026-10-27): 170+ spikes about every 6 s (17:39:13, :19, :25, :31)."""
 RECOVERED_BPM = 150.0
 RESPAWN_HEALTH = 0.9
+JUMP_EXACT_S = 0.3
+"""From 5.0 the drive says "traveling" itself; this only skips a single odd frame."""
+HULL_STEPS = (0.75, 0.5)
+"""The hull is reported as damaged when it falls below each of these."""
 GROUND_VEHICLE_AFTER_S = 12.0
 """Seated without a vehicle frame this long = a ground vehicle (they send none). In ships the vehicle frame arrives
 6-9 s after sitting down, so a shorter wait would mistake every boarding for a ground vehicle."""
@@ -47,6 +55,7 @@ class Thresholds:
     countermeasure_bursts: int = 3
     """'Low' means this many bursts or fewer are left."""
     hydrogen_low: float = 0.15
+    hull_critical: float = 0.25
 
 
 class _Hold:
@@ -99,6 +108,9 @@ class Handler:
         self._uec: int | None = None
         self._uec_pending: tuple[int, float] | None = None
         """(balance before the change, time of the latest change)"""
+        self._contract: dict | None = None
+        """The tracked contract as last sent; the game sends its details only when they change."""
+        self._contract_revision: int | None = None
 
     @staticmethod
     def _ship_holds() -> dict[str, _Hold]:
@@ -106,7 +118,8 @@ class Handler:
             "powerplant": _Hold(1.0, 1.0), "engines_off": _Hold(1.0), "engines_damaged": _Hold(1.0),
             "shields_down": _Hold(1.5, 3.0), "weapons_major": _Hold(1.0),
             "boost_critical": _Hold(0.3), "landed": _Hold(1.0, 1.0), "quantum": _Hold(1.0, 1.0),
-            "jump": _Hold(JUMP_ON_S, JUMP_OFF_S), "prox": _Hold(0.2), "hit": _Hold(0.0), "lock": _Hold(1.0),
+            "jump": _Hold(JUMP_ON_S, JUMP_OFF_S), "jump_exact": _Hold(JUMP_EXACT_S, JUMP_EXACT_S),
+            "prox": _Hold(0.2), "hit": _Hold(0.0), "lock": _Hold(1.0),
         }
 
     @property
@@ -129,6 +142,7 @@ class Handler:
         player = state["player"]
         if player is not None:
             player["locomotion"] = self._smooth_locomotion(player["locomotion"], t)
+            player["contract"] = self._tracked_contract(player.pop("contract_revision"), player["contract"])
             fired += self._player_events(player, t, thresholds)
         if self._first_frame_t is None:
             self._first_frame_t = t
@@ -141,7 +155,7 @@ class Handler:
             fired += self._ground_vehicle_events(player, t)
         if state["weapons"] is not None:
             fired += self._countermeasure_events(state["weapons"], t, thresholds)
-        state["derived"]["in_jump"] = self._holds["jump"].value if state["vehicle"] else False
+        state["derived"]["in_jump"] = self._in_jump(state["vehicle"]) if state["vehicle"] else False
         state["derived"]["heading_valid"] = state["derived"]["heading_valid"] and not state["derived"]["in_jump"]
         state["derived"]["player_down"] = self._dead
         if state["weapons"] is not None:
@@ -170,6 +184,16 @@ class Handler:
                 return self._locomotion
         self._locomotion, self._locomotion_pending = raw, None
         return raw
+
+    def _tracked_contract(self, revision: int | None, details: dict | None) -> dict | None:
+        """The details as last sent. A new revision without details: nothing is tracked any more. Joining a
+        session in the middle, the contract is not known until it changes."""
+        if details is not None:
+            self._contract = details
+        elif revision != self._contract_revision and self._contract_revision is not None:
+            self._contract = None
+        self._contract_revision = revision
+        return self._contract
 
     def _crossed_below(self, key: str, value: float, limit: float) -> bool:
         """True once when value drops below limit; re-armed when it is back above."""
@@ -296,8 +320,7 @@ class Handler:
             "boost_critical": holds["boost_critical"].update(instr["boost_critical"], t),
             "landed": holds["landed"].update(vehicle["landed"], t),
             "quantum": holds["quantum"].update(lights["qdrv"] == "nominal", t),
-            "jump": holds["jump"].update(
-                lights["thr"] == "major_on" and _weightless(instr["g"]) and not vehicle["landed"], t),
+            "jump": holds[_jump_hold(vehicle)].update(_jumping(vehicle), t),
             "prox": holds["prox"].update(_proximity(vehicle), t),
             "hit": holds["hit"].update(lights["hit"] in ("major_flashing", "major_on", "minor_flashing",
                                                          "minor_on"), t),
@@ -322,7 +345,25 @@ class Handler:
         hydrogen = instr["hydrogen_fuel"]
         if hydrogen > 0 and self._crossed_below("hydrogen", hydrogen, thresholds.hydrogen_low):
             fired.append(self._event("hydrogen_low", t, percent=round(hydrogen * 100)))
+        fired += self._hull_events(vehicle["hull"], t, thresholds)
         return fired
+
+    def _in_jump(self, vehicle: dict) -> bool:
+        return self._holds[_jump_hold(vehicle)].value
+
+    def _hull_events(self, hull: float | None, t: float, thresholds: Thresholds) -> list[TelemetryEvent]:
+        """One event per frame at most: the worst step the hull just fell below. A game before 5.0 sends no
+        hull."""
+        if hull is None:
+            return []
+        percent = round(hull * 100)
+        crossed = [limit for limit in (*HULL_STEPS, thresholds.hull_critical)
+                   if self._crossed_below(f"hull_{limit}", hull, limit)]
+        if not crossed or hull <= 0:
+            return []
+        if min(crossed) <= thresholds.hull_critical:
+            return [self._event("hull_critical", t, percent=percent)]
+        return [self._event("hull_damaged", t, percent=percent)]
 
     def _baseline(self, vehicle: dict) -> None:
         """A new vehicle: take its current values silently, so entering a ship is not a burst of events."""
@@ -339,7 +380,9 @@ class Handler:
         self._holds["lock"].reset(lights["radr"] == "major_on")
         self._holds["prox"].reset(_proximity(vehicle))
         self._holds["hit"].reset(lights["hit"] in ("major_flashing", "major_on", "minor_flashing", "minor_on"))
-        self._holds["jump"].reset(lights["thr"] == "major_on" and _weightless(instr["g"]) and not vehicle["landed"])
+        self._holds[_jump_hold(vehicle)].reset(_jumping(vehicle))
+        for key in [key for key in self._armed if key.startswith("hull_")]:
+            del self._armed[key]  # a new ship's hull is its baseline
         self._gear, self._vtol = vehicle["gear"], vehicle["vtol"]
         self._cm = {}
         self._armed.pop("hydrogen", None)  # a new ship's fuel level is its baseline
@@ -372,6 +415,19 @@ class Handler:
                     fired.append(self._event("countermeasures_low", t, kind=kind.capitalize(), count=count))
             known["count"] = count
         return fired
+
+
+def _jump_hold(vehicle: dict) -> str:
+    return "jump_exact" if vehicle["quantum"] is not None else "jump"
+
+
+def _jumping(vehicle: dict) -> bool:
+    """In a quantum jump. 5.0 says so itself; before that it is read from the lights: THR major with a
+    weightless g meter, off the ground."""
+    if vehicle["quantum"] is not None:
+        return vehicle["quantum"]["state"] == "traveling"
+    return (vehicle["lights"]["thr"] == "major_on" and _weightless(vehicle["instruments"]["g"])
+            and not vehicle["landed"])
 
 
 def _proximity(vehicle: dict) -> bool:

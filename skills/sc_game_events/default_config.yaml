@@ -487,6 +487,12 @@ custom_properties:
     property_type: boolean
     required: false
     value: true
+  - id: react_tm_hull
+    group: combat
+    name: Hull damage (Star Citizen 5.0)
+    property_type: boolean
+    required: false
+    value: true
   - id: react_telemetry_ship_alerts
     group: ship_alerts
     name: Enabled

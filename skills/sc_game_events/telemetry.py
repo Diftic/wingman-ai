@@ -22,6 +22,7 @@ SWITCHES: dict[str, tuple[str, tuple[str, ...]]] = {
     "tm_under_fire": (COMBAT, ("under_fire",)),
     "tm_locked_on": (COMBAT, ("locked_on",)),
     "tm_countermeasures": (COMBAT, ("countermeasures_low", "countermeasures_empty")),
+    "tm_hull": (COMBAT, ("hull_damaged", "hull_critical")),
     "tm_power": (SHIP_ALERTS, ("powerplant_offline", "powerplant_online")),
     "tm_engines": (SHIP_ALERTS, ("engines_damaged", "engines_offline")),
     "tm_weapons": (SHIP_ALERTS, ("weapons_unavailable",)),
@@ -93,6 +94,8 @@ REPORTS: dict[str, str] = {
     "locked_on": "Something has a weapons lock on the user's ship.",
     "countermeasures_low": "The user's ship: {kind} countermeasures are running low, {count} left.",
     "countermeasures_empty": "The user's ship: {kind} countermeasures are used up.",
+    "hull_damaged": "The user's ship: the hull is damaged, {percent} percent of it is left.",
+    "hull_critical": "The user's ship: the hull is nearly destroyed, only {percent} percent is left.",
     "ground_vehicle_entered": "The user is now in {vehicle}.",
     "health_low": "The user's health is low: {percent} percent.",
     "player_down": "The user is down and needs help. They are NOT stable or healed.",
@@ -170,7 +173,8 @@ def whereabouts(state: dict | None) -> str | None:
 
 
 NOT_LIVE = {
-    "waiting": "The game sends no telemetry: it is not running, or it was started before telemetry was switched on.",
+    "waiting": "The game sends no telemetry: it is not running, it was started before telemetry was switched on, "
+               "or it refuses Wingman (Settings > Star Citizen says why).",
     "game_without_telemetry": "Star Citizen runs without telemetry. Quit the RSI Launcher completely, tray icon "
                               "too, start it again and restart the game.",
     "connected": "Connected to Star Citizen, but no data yet: the pilot is in a menu or loading.",
@@ -245,6 +249,7 @@ def ship_summary(state: dict, log_ship: str = "") -> str:
         lines.append("In space (no planet altitude or heading).")
     lines.append(f"Hydrogen {instr['hydrogen_fuel'] * 100:.0f}%, boost {instr['boost_reserves'] * 100:.0f}%"
                  + (" (low)" if instr["boost_critical"] else "") + f", g {instr['g']:.1f}.")
+    lines += _ship_5(vehicle)
     on = [label for key, label in SETTING_NAMES.items() if vehicle["settings"][key]["active"]]
     lines.append("Active: " + (", ".join(on) if on else "none") + f"; gear {vehicle['gear']}"
                  + ("; lights on" if vehicle["lights_on"] else "") + ".")
@@ -261,6 +266,47 @@ def ship_summary(state: dict, log_ship: str = "") -> str:
                      + (", gimbals locked" if weapons["gimbals_locked"] else "")
                      + f"; decoys {cms['decoy']['count']}, noise {cms['noise']['count']}.")
     return "\n".join(lines)
+
+
+def _ship_5(vehicle: dict) -> list[str]:
+    """What Star Citizen 5.0 sends on top: hull and shields, master mode, the quantum drive, the doors. Each
+    part only when the game sends it; an older game sends none."""
+    lines = []
+    hull, shields = vehicle.get("hull"), vehicle.get("shields")
+    if hull is not None or shields:
+        parts = ([f"hull {hull * 100:.0f}%"] if hull is not None else []) \
+            + ([f"shields {shields['level'] * 100:.0f}%"] if shields else [])
+        lines.append(", ".join(parts).capitalize() + ".")
+    mode, quantum = vehicle.get("master_mode"), vehicle.get("quantum")
+    parts = [f"master mode {mode['mode']}"] if mode and mode["mode"] != "unspecified" else []
+    if quantum and quantum["state"] == "traveling" and quantum["eta_s"] is not None:
+        to = f" to {_literal(quantum['destination'])}" if quantum["destination"] else ""
+        distance = f", {quantum['distance_m'] / 1000:,.0f} km left" if quantum["distance_m"] is not None else ""
+        parts.append(f"quantum travel{to}: arrival in {quantum['eta_s']:.0f} s{distance}")
+    elif quantum and quantum["state"] not in ("unspecified", "off"):
+        parts.append(f"quantum drive {quantum['state']}")
+    doors = vehicle.get("doors")
+    if doors and doors["open"] != "unspecified":
+        parts.append(f"doors {doors['open']}" + (", locked" if doors["lock"] == "locked" else ""))
+    if parts:
+        lines.append("; ".join(parts).capitalize() + ".")
+    return lines
+
+
+def _place_lines(player: dict) -> list[str]:
+    """The place and the tracked contract (5.0). Names come from the game: bounded like the log's."""
+    lines = []
+    place = player.get("location")
+    if place and place["names"]:
+        where = ", ".join(_literal(name) for name in reversed(place["names"]) if name)
+        law = f"; jurisdiction {_literal(place['jurisdiction'])}" if place["jurisdiction"] else ""
+        lines.append(f"Place: {where}{law}" + ("; armistice zone" if place["armistice"] else "") + ".")
+    contract = player.get("contract")
+    if contract and contract["title"]:
+        objective = f": {_literal(contract['objective'])}" if contract["objective"] else ""
+        lines.append(f"Tracked contract \"{_literal(contract['title'])}\"{objective} "
+                     f"({contract['objectives_done']}/{contract['objectives_total']} objectives done).")
+    return lines
 
 
 def player_summary(state: dict) -> str:
@@ -283,4 +329,5 @@ def player_summary(state: dict) -> str:
                      + ("breathable" if player["breathable"] else "NOT breathable")
                      + f", gravity {player['gravity']:.1f} g.")
     lines.append(f"Wallet {player['uec_balance']:,} aUEC.")
+    lines += _place_lines(player)
     return "\n".join(lines)

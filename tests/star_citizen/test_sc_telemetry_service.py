@@ -124,6 +124,93 @@ def test_a_renamed_service_reads_as_incompatible(telemetry, monkeypatch):
     assert ScTelemetryState.CONNECTED not in seen[first:]  # it does not flicker with every retry
 
 
+def _profile(folder, passphrase: str | None) -> str:
+    """A game folder whose PTU profile holds this passphrase, as Star Citizen 5.0 saves it."""
+    profile = folder / "PTU" / "user" / "client" / "0" / "Profiles" / "default" / "attributes.xml"
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    attribute = f' <Attr name="GameTelemetryPassphrase" value="{passphrase}"/>\n' if passphrase else ""
+    profile.write_text(f'<Attributes Version="1">\n <Attr name="Foo" value="1"/>\n{attribute}</Attributes>\n')
+    return str(folder)
+
+
+def test_star_citizen_5_0_gets_the_passphrase_from_its_own_profile(telemetry, tmp_path, monkeypatch):
+    locked = FakeGame(passphrase="amber-falcon-nine")
+    from services.sc_telemetry import reader
+
+    monkeypatch.setattr(reader, "ADDRESS", locked.address)
+
+    async def run():
+        await telemetry.apply_settings(True, _profile(tmp_path, "amber-falcon-nine"))
+        await until(lambda: locked.calls)
+        await _stream(locked, _ship(), 0.5)
+        await until(lambda: telemetry.state() is not None)
+        status = telemetry.status()
+        await telemetry.stop()
+        return status
+
+    try:
+        status = asyncio.run(run())
+    finally:
+        locked.stop()
+    assert status.state == ScTelemetryState.LIVE and locked.refused == 0
+
+
+def test_a_refused_passphrase_is_not_tried_again_until_the_game_saves_a_new_one(telemetry, tmp_path, monkeypatch):
+    """The game locks telemetry after five quick failures, so a refusal must not repeat with every reconnect."""
+    locked = FakeGame(passphrase="amber-falcon-nine")
+    from services.sc_telemetry import reader
+
+    monkeypatch.setattr(reader, "ADDRESS", locked.address)
+    monkeypatch.setattr(reader, "RETRY_S", (0.05,))
+    folder = _profile(tmp_path, "old-stale-words")
+
+    async def run():
+        await telemetry.apply_settings(True, folder)
+        await until(lambda: locked.refused)
+        await asyncio.sleep(0.6)  # a dozen reconnects' worth
+        refused, status = locked.refused, telemetry.status()
+        assert not telemetry.answering  # skills fall back to the game log
+        _profile(tmp_path, "amber-falcon-nine")  # the player pressed Regenerate, the game saved it
+        await until(lambda: locked.calls > refused)
+        await _stream(locked, _ship(), 0.5)
+        await until(lambda: telemetry.state() is not None)
+        live = telemetry.status()
+        await telemetry.stop()
+        return refused, status, live
+
+    try:
+        refused, status, live = asyncio.run(run())
+    finally:
+        locked.stop()
+    assert refused == 1 and locked.refused == 1
+    assert status.state == ScTelemetryState.WAITING and "passphrase" in status.detail
+    assert "old-stale-words" not in status.detail
+    assert live.state == ScTelemetryState.LIVE and live.detail is None
+
+
+def test_without_a_passphrase_the_status_says_what_is_missing(telemetry, tmp_path, monkeypatch):
+    locked = FakeGame(passphrase="amber-falcon-nine")
+    from services.sc_telemetry import reader
+
+    monkeypatch.setattr(reader, "ADDRESS", locked.address)
+    monkeypatch.setattr(reader, "RETRY_S", (0.05,))
+
+    async def run():
+        await telemetry.apply_settings(True, _profile(tmp_path, None))
+        await until(lambda: locked.refused)
+        await asyncio.sleep(0.4)
+        status = telemetry.status()
+        await telemetry.stop()
+        return status
+
+    try:
+        status = asyncio.run(run())
+    finally:
+        locked.stop()
+    assert locked.refused == 1
+    assert status.state == ScTelemetryState.WAITING and "Star Citizen folder" in status.detail
+
+
 def test_nothing_listening_is_waiting_and_a_running_game_without_telemetry_says_so(telemetry, tmp_path, monkeypatch):
     from services.sc_telemetry import reader
 

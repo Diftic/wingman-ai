@@ -2,7 +2,8 @@
 
 The moments in sc_telemetry_fixtures/ were cut from live field tests (Star Citizen 4.10.2, 2026-10-26 to
 2026-10-28): one line per frame, {"t": unix time, "frame": the frame as JSON}. They hold ship and weapon instance
-ids, seat names and a UEC balance, no player names.
+ids, seat names and a UEC balance, no player names. quantum_jump_5_0 is from Star Citizen 5.0 (PTU 5.0.205,
+2026-12-18), every fourth frame: spooling, a jump of 112 seconds, the arrival and a tracked contract.
 """
 
 import gzip
@@ -57,9 +58,12 @@ def to_message(frame: dict):
 class FakeGame:
     """A game on a free local port. It streams what `send` gets to every caller and keeps the stream open in
     between, like the game in its menus, until `close_stream` or `stop`. With `telemetry=False` it answers like a
-    game without the service (a patch that renamed it)."""
+    game without the service (a patch that renamed it). With a `passphrase` it refuses every call that does not
+    bring it, as Star Citizen 5.0 does; `refused` counts those."""
 
-    def __init__(self, telemetry: bool = True) -> None:
+    def __init__(self, telemetry: bool = True, passphrase: str | None = None) -> None:
+        self.passphrase = passphrase
+        self.refused = 0
         self._frames: list[dict] = []
         self._new = threading.Condition()
         self._closed = False
@@ -92,6 +96,11 @@ class FakeGame:
 
     def _stream(self, request, context):
         self.calls += 1
+        if self.passphrase is not None:
+            sent = dict(context.invocation_metadata()).get("authorization")
+            if sent != f"Bearer {self.passphrase}":
+                self.refused += 1
+                context.abort(grpc.StatusCode.UNAUTHENTICATED, "Missing or wrong telemetry passphrase.")
         with self._new:
             sent = len(self._frames)  # a new caller gets what comes from now on
         while context.is_active():

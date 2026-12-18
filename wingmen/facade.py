@@ -1828,7 +1828,10 @@ class SkillScTelemetry:
         """The ship and the pilot right now: "vehicle" (instruments, power,
         lights, settings, gear; None outside a ship's seat), "player"
         (vitals, locomotion, UEC balance), "weapons" and "derived" (in a
-        planet's frame, heading valid, in a jump, player down). A copy; None
+        planet's frame, heading valid, in a jump, player down). From Star
+        Citizen 5.0 also the hull, shields, master mode, quantum drive and
+        doors of the vehicle, the player's location and tracked contract, and
+        "game"; each is None when the game does not send it. A copy; None
         while telemetry is not live."""
         return self._service().state()
 

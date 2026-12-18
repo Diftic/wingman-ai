@@ -1,7 +1,11 @@
 """One telemetry frame (protobuf JSON dict, field names as in the schema) -> a plain, complete state dict.
 
 Missing fields read as their defaults (false, 0), because the stream leaves out default values. Values the game never
-fills (doors, presets, quantum fuel, manufacturer) are not reported as if they worked. Rules: the field-test report.
+fills (presets) are not reported as if they worked. Rules: the field-test report.
+
+What Star Citizen 5.0 added (hull, shields, master mode, quantum travel, doors, the place, the tracked contract, the
+game's own state) is None when the game does not send it, so a skill can tell "not sent" from "zero": a game before
+5.0 sends none of it. Seen live on PTU 5.0.205 (2026-12-18).
 """
 from __future__ import annotations
 
@@ -44,6 +48,40 @@ def _fraction(current: float, maximum: float) -> float:
     return current / maximum if maximum > 0 else 0.0
 
 
+def _place(location: dict | None) -> dict | None:
+    """Where the pilot is: the names from the system down ("Nyx System", "Nyx", "People's Service Station
+    Alpha"), whose law applies and whether weapons are locked. In a quantum jump only the system is left."""
+    if location is None:
+        return None
+    hierarchy = location.get("hierarchy", [])
+    jurisdiction = location.get("jurisdiction") or {}
+    return {
+        "names": [str(level.get("display_name", "")) for level in hierarchy],
+        "ids": [str(level.get("id", "")) for level in hierarchy],
+        "jurisdiction": str(jurisdiction.get("display_name", "")),
+        "jurisdiction_id": str(jurisdiction.get("id", "")),
+        "armistice": bool(location.get("armistice_zone", False)),
+    }
+
+
+def _contract(tracked: dict | None) -> dict | None:
+    """The contract the pilot tracks. Every frame carries its revision number, the details come only in the
+    frame where they change; the handler keeps them."""
+    details = (tracked or {}).get("details")
+    if details is None:
+        return None
+    ends = details.get("ends_at_unix_ms")
+    return {
+        "id": str(details.get("contract_id", "")),
+        "title": str(details.get("title", "")),
+        "giver": str(details.get("giver_name", "")),
+        "objective": str((details.get("current_objective") or {}).get("text", "")),
+        "objectives_done": int(details.get("objectives_completed", 0)),
+        "objectives_total": int(details.get("objectives_total", 0)),
+        "ends_at": int(ends) / 1000 if ends is not None else None,
+    }
+
+
 def _player(actor: dict | None) -> dict | None:
     if actor is None:
         return None
@@ -61,6 +99,12 @@ def _player(actor: dict | None) -> dict | None:
         "seat": state.get("seat_name", ""),
         "crew_role": _enum(state.get("crew_role"), "ACTOR_CREW_ROLE_"),
         "uec_balance": int(state.get("uec_balance", 0)),
+        "name": str(state.get("player_name", "")),
+        "operator_mode": _enum(state.get("operator_mode"), "ACTOR_OPERATOR_MODE_"),
+        "crime_stat": int(state.get("crime_stat", 0)),
+        "location": _place(state.get("location")),
+        "contract_revision": (state.get("tracked_contract") or {}).get("revision"),
+        "contract": _contract(state.get("tracked_contract")),
         **gauges,
         "heart_rate": float(vitals.get("heart_rate", 0.0)),
         "gravity": float(vitals.get("gravity", 0.0)),
@@ -79,6 +123,44 @@ def _instance(name: str) -> tuple[str, str]:
     return (head, tail) if head and tail.isdigit() else (name, "")
 
 
+def _shields(shields: dict | None) -> dict | None:
+    """`level` is the whole shield, 0 to 1. `faces` has one entry on a small ship (one bubble) and four on a
+    larger one; their order is not known yet."""
+    if shields is None:
+        return None
+    return {"level": float(shields.get("level", 0.0)), "faces": [float(face) for face in shields.get("faces", [])]}
+
+
+def _master_mode(mode: dict | None) -> dict | None:
+    if mode is None:
+        return None
+    return {"mode": _enum(mode.get("mode"), "VEHICLE_MASTER_MODE_"), "spooled": bool(mode.get("spooled", False))}
+
+
+def _quantum(travel: dict | None) -> dict | None:
+    """The quantum drive: off, idle, aligning, traveling, cooldown. The time and the distance left are sent
+    while traveling only; the destination was never filled in the field test."""
+    if travel is None:
+        return None
+    eta, distance = travel.get("eta_seconds"), travel.get("remaining_distance_m")
+    return {
+        "state": _enum(travel.get("state"), "QUANTUM_TRAVEL_STATE_"),
+        "spool": float(travel.get("spool_ratio", 0.0)),
+        "calibration": float(travel.get("calibration_ratio", 0.0)),
+        "destination": str((travel.get("destination") or {}).get("display_name", "")),
+        "eta_s": float(eta) if eta is not None else None,
+        "distance_m": float(distance) if distance is not None else None,
+    }
+
+
+def _doors(doors: dict | None) -> dict | None:
+    """One state for the whole ship, not a list of doors."""
+    if doors is None:
+        return None
+    return {"open": _enum(doors.get("open_state"), "DOOR_OPEN_STATE_"),
+            "lock": _enum(doors.get("lock_state"), "DOOR_LOCK_STATE_")}
+
+
 def _vehicle(vehicle: dict | None) -> dict | None:
     state = (vehicle or {}).get("state")
     if state is None:
@@ -92,16 +174,22 @@ def _vehicle(vehicle: dict | None) -> dict | None:
     flight_state = flight.get("state", {})
     settings = flight.get("settings", {})
     lights = state.get("annunciators", {})
+    hull, quantum_fuel = state.get("health"), instruments.get("quantum_fuel")
     return {
         "name": name,
         "instance_id": _instance(name)[1],
         "class_name": class_name,
-        "manufacturer": MANUFACTURERS.get(class_name.split("_", 1)[0], ""),
+        "manufacturer": MANUFACTURERS.get(class_name.split("_", 1)[0]) or str(state.get("manufacturer", "")),
         "type": _enum(state.get("type"), "VEHICLE_TYPE_"),
         "lights_on": bool(state.get("lights_enabled", False)),
         "landed": bool(flight_state.get("is_landed", False)),
         "gear": _enum(flight_state.get("gear"), "VEHICLE_COMPONENT_DEPLOYMENT_STATE_"),
         "vtol": _enum(flight_state.get("vtol"), "VEHICLE_COMPONENT_DEPLOYMENT_STATE_"),
+        "hull": float(hull) if hull is not None else None,
+        "shields": _shields(state.get("shields")),
+        "master_mode": _master_mode(state.get("master_mode")),
+        "quantum": _quantum(state.get("quantum_travel")),
+        "doors": _doors(state.get("doors")),
         "instruments": {
             "speed": float(instruments.get("speed", 0.0)),
             "heading": float(instruments.get("heading", 0.0)),
@@ -112,6 +200,7 @@ def _vehicle(vehicle: dict | None) -> dict | None:
             "g": g_current,
             "g_max": g_max,
             "hydrogen_fuel": float(instruments.get("hydrogen_fuel", 0.0)),
+            "quantum_fuel": float(quantum_fuel) if quantum_fuel is not None else None,
             "boost_engaged": bool(boost.get("engaged", False)),
             "boost_output": float(boost.get("output", 0.0)),
             "boost_reserves": float(boost.get("reserves", 0.0)),
@@ -153,6 +242,14 @@ def _section(read, value, broken: list[str], name: str):
         return None
 
 
+def _game(game: dict | None) -> dict | None:
+    """The game's own state (5.0): front_end, loading or in_game, the mode and whether a menu is open."""
+    if game is None:
+        return None
+    return {"state": _enum(game.get("state"), "GAME_STATE_"), "mode": str(game.get("game_mode", "")),
+            "menu_open": bool(game.get("menu_open", False))}
+
+
 def normalize(frame: dict) -> dict:
     """The full state of one frame, with the derived flags that need only this frame. `broken` lists the parts
     that could not be read."""
@@ -169,6 +266,7 @@ def normalize(frame: dict) -> dict:
         "weapons": _section(_weapons, frame.get("weapons"), broken, "weapons"),
         "turret": {"light_amplification": bool((frame.get("turret") or {}).get("light_amplification", False))}
         if "turret" in frame else None,
+        "game": _section(_game, frame.get("game"), broken, "game"),
         "game_events": _section(
             lambda events: [_enum(e.get("type"), "GAME_EVENT_TYPE_") for e in (events or {}).get("events", [])],
             frame.get("events"), broken, "events") or [],

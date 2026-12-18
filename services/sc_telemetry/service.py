@@ -1,8 +1,10 @@
 """Reads Star Citizen's own telemetry stream and hands the ship's and the pilot's state to skills.
 
 Star Citizen (4.10.2 and later) runs a local, read-only gRPC server on 127.0.0.1:2942 when the variable
-GRPC_CLIENT_SERVER_ENABLED=true is in the game's environment. It streams about 17 frames a second after the player
-has spawned: flight instruments, power, the warning lights, weapons, countermeasures and the pilot's vitals.
+GRPC_CLIENT_SERVER_ENABLED=true is in the game's environment. It streams about 17 frames a second (20 from 5.0 on)
+after the player has spawned: flight instruments, power, the warning lights, weapons, countermeasures and the pilot's
+vitals; 5.0 adds hull, shields, master mode, quantum travel, the place and the tracked contract, and asks for a
+passphrase, which Core reads from the game's profile (passphrase.py).
 
 One reader for the whole process, started and stopped by `settings.sc_telemetry` (and only while the user plays Star
 Citizen). It runs in its own thread because the gRPC stream blocks. Skills see it as `self.wingman.sc_telemetry`
@@ -37,6 +39,7 @@ from services.sc_telemetry import windows_env
 from services.sc_telemetry.events import TelemetryEvent
 from services.sc_telemetry.handler import Handler
 from services.sc_telemetry.health import GameLogCheck
+from services.sc_telemetry.passphrase import read_passphrase
 from services.star_citizen.game_folder import ENVIRONMENTS
 
 FRAME_STALE_S = 3.0
@@ -51,6 +54,16 @@ LOG_EVERY_S = 30.0
 DATA_DIR_NAME = "sc_telemetry"
 VARIABLE_RECORD = "windows_variable.json"
 """Whether Core set the Windows variable. Core removes only a variable it set itself, never one set by hand."""
+
+REFUSED_DETAIL = {
+    "no_passphrase": "Star Citizen asks for its telemetry passphrase (5.0 and later), and Wingman found none in the "
+                     "game's profile. Check the Star Citizen folder in the settings.",
+    "wrong_passphrase": "Star Citizen did not take the telemetry passphrase from its profile. Wingman tries again "
+                        "once the game has saved a new one, or in a minute.",
+    "locked": "Star Citizen locked its telemetry after too many wrong passphrases, from Wingman or another "
+              "program. Wingman tries again in a minute.",
+}
+"""What the settings page shows while the game refuses the stream (reader.REFUSED)."""
 
 printr = Printr()
 
@@ -189,6 +202,7 @@ class ScTelemetryService:
             on_state=lambda state, detail: self._on_reader_state(generation, state, detail),
             on_error=lambda error: self._on_frame_error(generation, error),
             address=reader.ADDRESS,
+            passphrase=lambda: read_passphrase(self._game_path, ENVIRONMENTS),
         )
         self._reader.start()
         self._monitor_task = self._loop.create_task(self._monitor())
@@ -408,10 +422,14 @@ class ScTelemetryService:
             self._reader_state = state
             if state == reader.INCOMPATIBLE:
                 self._detail = detail
+            elif state == reader.REFUSED:
+                self._detail = REFUSED_DETAIL.get(detail or "", detail)
             elif self._failed_frames < FAILED_FRAMES_INCOMPATIBLE:
                 self._detail = None
         if state == reader.INCOMPATIBLE:
             self._log_limited("incompatible", f"the game answers in a way Wingman does not know: {detail}")
+        elif state == reader.REFUSED:
+            self._log_limited(f"refused_{detail}", f"the game refuses the stream: {REFUSED_DETAIL.get(detail or '', detail)}")
         elif state in (reader.CONNECTED, reader.LIVE):
             _log(f"telemetry {state}", LogType.INFO)
         self._call_soon(self._schedule_publish)
