@@ -760,6 +760,11 @@ discoverable_by_default: true
 # Leave it out when your skill needs neither.
 requires:
   - sc_gamelog
+# At least one of these must be on, for a skill that works with either source,
+# like the Star Citizen events with the log or the telemetry. Combines with `requires`.
+# requires_any:
+#   - sc_gamelog
+#   - sc_telemetry
 
 # CRITICAL: This is how the AI finds your skill!
 description:
@@ -1136,6 +1141,7 @@ property_groups:
     name: Combat # The heading
     hint: Shields, hits and locks. # Optional, shown below the heading
     toggle: react_combat # Optional: a boolean setting shown as the switch in the heading
+    requires: [sc_telemetry] # Optional: services its settings need; while one is off, the client folds the group away and says what to switch on
   - id: survival
     name: Survival
 
@@ -1155,6 +1161,13 @@ custom_properties:
     property_type: boolean
     value: true
     group: combat
+```
+
+A skill that reacts to events on every Wingman by itself, like Star Citizen Events, can add `event_switches` (optionally with `master:`, a boolean setting that silences all reactions). The client then warns when a switch in a toggled group is on for more than one Wingman of the config: each of them would react. Splitting events between Wingmen stays possible. An event setting can also be a `single_select` with the values `critical`, `important`, `reference` and `unimportant` instead of a switch (Star Citizen Events): it counts as on while it is `critical` or `important`, and `critical` also while the master is off.
+
+```yaml
+event_switches:
+  master: speak_about_events
 ```
 
 How it is shown:
@@ -1971,7 +1984,8 @@ pilot's vitals. Core reads it in one background reader for all Wingmen
 the pilot sits down in a new ship, no heading outside a planet's frame or in a
 jump) and turns it into events. The log knows missions, places and trades; the
 telemetry knows the ship and the body. A skill that needs it declares
-`requires: [sc_telemetry]`.
+`requires: [sc_telemetry]`; one that works with the log or the telemetry declares
+`requires_any: [sc_gamelog, sc_telemetry]`.
 
 | Member | Description |
 | --- | --- |
