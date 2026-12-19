@@ -1001,3 +1001,161 @@ def test_the_latest_events_include_the_telemetry_when_speaking_too(monkeypatch):
 
     answer = asyncio.run(run())
     assert wingman.said == [] and "weapons lock" in answer
+
+
+# --- the information category of each event ----------------------------------------
+
+
+def _log_entry(kind, **data):
+    from datetime import datetime, timezone
+
+    return SimpleNamespace(type=kind, data=data, time=datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc))
+
+
+def test_every_event_setting_is_a_dropdown_of_the_four_categories():
+    """User, 2026-12-19: the player decides how important each event is."""
+    from skills.sc_game_events import telemetry
+    from skills.sc_game_events.main import CRITICAL_BY_DEFAULT, LEVELS, MASTERS, SWITCHES
+
+    raw = yaml.safe_load(open(CONFIG, encoding="utf-8"))
+    props = {prop["id"]: prop for prop in raw["custom_properties"]}
+    events = (set(SWITCHES) | set(telemetry.SWITCHES)) - MASTERS
+    for switch in events:
+        prop = props[f"react_{switch}"]
+        assert prop["property_type"] == "single_select", switch
+        assert [option["value"] for option in prop["options"]] == list(LEVELS), switch
+        assert (prop["value"] == "critical") == (switch in CRITICAL_BY_DEFAULT), switch
+    for master in MASTERS:
+        assert props[f"react_{master}"]["property_type"] == "boolean", master
+
+
+def test_reference_info_is_known_but_never_said(monkeypatch):
+    _clocked(monkeypatch)
+    wingman = FakeWingman()
+    _sources(wingman)
+    wingman.sc_gamelog.recent = lambda count: []
+
+    async def run():
+        skill = _skill(wingman, react_tm_shields="reference")
+        skill._on_telemetry(make_event("shields_down", 1.0))
+        await asyncio.sleep(0.2)
+        answer = await skill.star_citizen_status("recent_events")
+        await skill.unload()
+        return answer
+
+    answer = asyncio.run(run())
+    assert wingman.said == [] and "shields are down" in answer
+
+
+def test_unimportant_info_is_neither_said_nor_kept(monkeypatch):
+    _clocked(monkeypatch)
+    wingman = FakeWingman()
+    _sources(wingman)
+    wingman.sc_gamelog.recent = lambda count: [
+        _log_entry("armistice_zone", action="entered"),
+        _log_entry("mission_accepted", mission_name="Courier run"),
+    ]
+
+    async def run():
+        skill = _skill(wingman, react_tm_shields="unimportant", react_armistice_zone="unimportant")
+        skill._on_telemetry(make_event("shields_down", 1.0))
+        skill._on_event(_event("armistice_zone", action="entered"))
+        await asyncio.sleep(0.2)
+        answer = await skill.star_citizen_status("recent_events")
+        await skill.unload()
+        return answer
+
+    answer = asyncio.run(run()).lower()
+    assert wingman.said == []
+    assert "shields" not in answer and "armistice" not in answer and "courier run" in answer
+
+
+def test_critical_info_comes_through_while_the_wingman_only_answers_when_asked(monkeypatch):
+    _clocked(monkeypatch)
+    wingman = FakeWingman()
+    _sources(wingman)
+
+    async def run():
+        skill = _skill(wingman, speak_about_events=False, react_armistice_zone="critical")
+        skill._on_telemetry(make_event("shields_down", 1.0))  # Important: stays quiet.
+        skill._on_event(_event("jurisdiction_change", jurisdiction="UEE"))  # Important too.
+        skill._on_event(_event("armistice_zone", action="entered"))
+        skill._on_telemetry(make_event("player_down", 1.0))  # Critical unless the player says otherwise.
+        await until(lambda: wingman.said)
+        await asyncio.sleep(0.2)
+        await skill.unload()
+
+    asyncio.run(run())
+    reports = " ".join(text for _, text in wingman.prompts)
+    assert "user is down" in reports and "rmistice" in reports
+    assert "shields" not in reports and "UEE" not in reports
+
+
+def test_critical_info_leads_the_line_and_is_not_stopped_by_the_limit(monkeypatch):
+    clock = _clocked(monkeypatch)
+    wingman = FakeWingman()
+    _sources(wingman)
+    wingman.audio.is_playing = True
+
+    async def run():
+        skill = _skill(wingman, react_location=True, max_unanswered=1, react_tm_weapons="critical")
+        skill._on_event(_event("location_arrived", location_name="Baijini Point"))
+        clock[0] += 1
+        skill._on_telemetry(make_event("weapons_unavailable", 1.0))
+        wingman.audio.is_playing = False
+        await until(lambda: len(wingman.said) == 1)
+        first = wingman.prompts[0][1].split("Report:\n", 1)[1]
+        assert first.startswith("- The user's ship: the weapons have no power.") and "Baijini Point" in first
+        clock[0] += 200  # The limit of one reaction is used up now.
+        skill._on_telemetry(make_event("shields_down", 1.0))
+        skill._on_telemetry(make_event("weapons_unavailable", 1.0))
+        await until(lambda: len(wingman.said) == 2)
+        await skill.unload()
+
+    asyncio.run(run())
+    second = wingman.prompts[1][1].split("Report:\n", 1)[1]
+    assert "weapons have no power" in second and "shields" not in second
+
+
+def test_critical_routine_info_is_not_held_back_by_the_routine_gap(monkeypatch):
+    clock = _clocked(monkeypatch)
+
+    def said(level):
+        wingman = FakeWingman()
+        _sources(wingman)
+
+        async def run():
+            skill = _skill(wingman, max_unanswered=0, react_tm_gear=level)
+            skill._on_telemetry(make_event("gear_deployed", 1.0))
+            await until(lambda: wingman.said)
+            clock[0] += 120  # Past the event's own cooldown and the repeat window, inside the routine gap.
+            skill._on_telemetry(make_event("gear_retracted", 1.0))
+            await asyncio.sleep(0.3)
+            await skill.unload()
+
+        asyncio.run(run())
+        return len(wingman.said)
+
+    assert said("important") == 1 and said("critical") == 2
+
+
+def test_a_switch_saved_by_an_older_version_still_counts(monkeypatch):
+    """True was "on": the event's default category. False was "off"."""
+    def said(**values):
+        _clocked(monkeypatch)
+        wingman = FakeWingman()
+        _sources(wingman)
+
+        async def run():
+            skill = _skill(wingman, max_unanswered=0, **values)
+            skill._on_telemetry(make_event("shields_down", 1.0))
+            skill._on_telemetry(make_event("locked_on", 1.0))
+            await until(lambda: wingman.said)
+            await asyncio.sleep(0.2)
+            await skill.unload()
+
+        asyncio.run(run())
+        return " ".join(text for _, text in wingman.prompts)
+
+    reports = said(react_tm_shields=True, react_tm_locked_on=False)
+    assert "shields are down" in reports and "weapons lock" not in reports

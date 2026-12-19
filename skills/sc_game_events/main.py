@@ -17,8 +17,9 @@ so it is said once. Both go into one queue: what comes within a few seconds
 becomes one line, and one limit counts the lines of both.
 
 Which events are worth a word, and how often, decides the policy Mallachi wrote
-for the SC Log Reader skill (notifications.py), with its settings: one switch
-per type of event, under one master per category. The line itself comes from the
+for the SC Log Reader skill (notifications.py), with its settings: one
+category per type of event (critical, important, reference, unimportant; the
+user picks it), under one master switch per group. The line itself comes from the
 support model, in character and in the user's language, and is shown in the
 chat and the HUD, spoken and kept in the conversation.
 """
@@ -56,6 +57,19 @@ if TYPE_CHECKING:
 SWITCHES = tuple(_CATEGORIES) + tuple(
     option.removeprefix("notify_") for option in NOTIFICATION_OPTIONS
 )
+LEVELS = ("critical", "important", "reference", "unimportant")
+"""How much an event matters to the user, picked per event in the settings
+(user, 2026-12-19). Critical: always said, also while the Wingman only answers
+when asked, first in the line, past the limit of reactions and the routine
+pacing. Important: said when the Wingman is free. Reference: never said, kept
+for the status tool. Unimportant: neither said nor kept."""
+MASTERS = frozenset(_CATEGORIES) | {master for master, _ in telemetry.SWITCHES.values()}
+"""`react_<master>` stays a switch: it turns a whole group on or off."""
+CRITICAL_BY_DEFAULT = frozenset({"injury", "incapacitated", "tm_down", "tm_health", "tm_under_fire"})
+"""Danger to life. Also what a switch saved as "on" by an older version means
+for these; keep it in step with default_config.yaml and the 3.3.0 migration."""
+LOG_SWITCH = {kind: option.removeprefix("notify_") for option, kinds in NOTIFICATION_OPTIONS.items() for kind in kinds}
+TELEMETRY_SWITCH = {kind: switch for switch, (_, kinds) in telemetry.SWITCHES.items() for kind in kinds}
 PROMPT_FILE = Path(__file__).parent / "reaction_prompt.md"
 REACTION_CHARS = 300
 RECENT_LINES = 5
@@ -164,9 +178,9 @@ class ScGameEvents(Skill):
         """Reactions since the user last said something."""
         self._recent_lines: deque[str] = deque(maxlen=RECENT_LINES)
         self._angle = ""
-        self._waiting: list[tuple[float, str, str | None, bool]] = []
-        """Reports not said yet, with the time they came, their routine group
-        and whether they lead (LEAD_EVENTS)."""
+        self._waiting: list[tuple[float, str, str | None, bool, bool]] = []
+        """Reports not said yet, with the time they came, their routine group,
+        whether they lead (LEAD_EVENTS) and whether the user calls them critical."""
         self._told_for_ship: dict[str, str] = {}
         """ONCE_PER_SHIP events and the ship they were last said for."""
         self._telling: dict[str, tuple[str, str]] = {}
@@ -180,12 +194,24 @@ class ScGameEvents(Skill):
 
     # --- settings, read fresh -------------------------------------------------
 
+    def _level(self, switch: str) -> str:
+        """The category the user picked for an event. A switch saved by an
+        older version still counts: on is the event's default, off is unimportant."""
+        value = self.retrieve_custom_property_value(f"react_{switch}", [])
+        if value in LEVELS:
+            return value
+        if value is False:
+            return "unimportant"
+        return "critical" if switch in CRITICAL_BY_DEFAULT else "important"
+
+    def _said_levels(self) -> tuple[str, ...]:
+        return ("critical", "important") if self._speaks() else ("critical",)
+
     def _enabled_events(self) -> frozenset[str]:
-        settings = {}
-        for switch in SWITCHES:
-            value = self.retrieve_custom_property_value(f"react_{switch}", [])
-            if value is not None:  # A missing switch counts as on.
-                settings[f"notify_{switch}"] = bool(value)
+        said = self._said_levels()
+        settings = {f"notify_{category}": self._switch(category) for category in _CATEGORIES}
+        for option in NOTIFICATION_OPTIONS:
+            settings[option] = self._level(option.removeprefix("notify_")) in said
         events = enabled_notification_events(settings)
         for topic, (_, log_events, _) in telemetry.SOURCES.items():
             if self._source(topic) == telemetry.TELEMETRY:
@@ -194,8 +220,9 @@ class ScGameEvents(Skill):
 
     def _enabled_telemetry(self) -> frozenset[str]:
         enabled: set[str] = set()
+        said = self._said_levels()
         for switch, (master, events) in telemetry.SWITCHES.items():
-            if self._switch(master) and self._switch(switch):
+            if self._switch(master) and self._level(switch) in said:
                 enabled.update(events)
         for topic, (_, _, telemetry_events) in telemetry.SOURCES.items():
             if self._source(topic) == telemetry.LOG:
@@ -222,8 +249,8 @@ class ScGameEvents(Skill):
         return chosen
 
     def _speaks(self) -> bool:
-        """False: nothing is said on an event; the status tool is the only
-        way the Wingman learns of the game (a missing switch counts as on)."""
+        """False: only critical events are said; for the rest the status tool
+        is the way the Wingman learns of the game (a missing switch counts as on)."""
         value = self.retrieve_custom_property_value("speak_about_events", [])
         return True if value is None else bool(value)
 
@@ -291,13 +318,12 @@ class ScGameEvents(Skill):
             # spoken, it became "navigation module locked onto an unmapped
             # region" six times in one evening. The status tool still shows it.
             return
-        if not self._speaks():
-            return  # The log reader keeps the event for the status tool.
         events = self._enabled_events()
         if not events:
-            return
+            return  # The log reader keeps the event for the status tool.
+        critical = event.type in LOG_SWITCH and self._level(LOG_SWITCH[event.type]) == "critical"
         group = ROUTINE_GROUPS.get(event.type)
-        if group and _now() - self._routine_spoken.get(group, float("-inf")) < self._routine_gap():
+        if group and not critical and _now() - self._routine_spoken.get(group, float("-inf")) < self._routine_gap():
             return
         if self._policy is None or events != self._events:
             # The policy remembers what it said; a new selection starts fresh.
@@ -326,24 +352,40 @@ class ScGameEvents(Skill):
                 reports.append(message["text"])
         if not reports:
             return
-        self._queue(reports, group, now, lead=event.type in LEAD_EVENTS)
+        self._queue(reports, group, now, lead=event.type in LEAD_EVENTS, critical=critical)
+
+    def _telemetry_level(self, event_type: str) -> str:
+        """A rule the user wrote themselves (field.*) has no setting of its own
+        and is important while its group is on; an event of a newer Core is
+        kept and not said until it has a setting."""
+        if event_type.startswith("field."):
+            return "important"
+        switch = TELEMETRY_SWITCH.get(event_type)
+        return self._level(switch) if switch else "reference"
 
     def _on_telemetry(self, event) -> None:
-        """A telemetry event: one switch per event, a cooldown per event (it
+        """A telemetry event: one category per event, a cooldown per event (it
         comes as often as the game shows it: 'under fire' every few seconds in
-        a fight), and the routine pacing for what comes on every flight."""
+        a fight, whatever its category), and the routine pacing for what comes
+        on every flight."""
         now = _now()
-        self._keep_telemetry(event, now)
+        level = self._telemetry_level(event.type)
+        if level != "unimportant":
+            self._keep_telemetry(event, now)
         if event.type == "took_off":
             self._forget_repaired()
-        enabled = self._switch(event.group) if event.type.startswith("field.") else event.type in self._enabled_telemetry()
-        if not self._speaks() or not enabled:
+        if event.type.startswith("field."):
+            enabled = self._speaks() and self._switch(event.group)
+        else:
+            enabled = event.type in self._enabled_telemetry()
+        if not enabled:
             return
+        critical = level == "critical"
         offered = self._telemetry_offered.get(event.type)
         if offered is not None and now - offered < event.cooldown_s:
             return
         group = telemetry.ROUTINE_GROUPS.get(event.type)
-        if group and now - self._routine_spoken.get(group, float("-inf")) < self._routine_gap():
+        if group and not critical and now - self._routine_spoken.get(group, float("-inf")) < self._routine_gap():
             return
         if not self._worth_saying_aboard(event.type):
             return
@@ -355,10 +397,10 @@ class ScGameEvents(Skill):
         text = telemetry.report(event)
         if event.type in ONCE_PER_SHIP and (ship := self._ship_key()):
             self._telling[text] = (event.type, ship)
-        self._queue([text], group, now, lead=event.type in LEAD_EVENTS)
+        self._queue([text], group, now, lead=event.type in LEAD_EVENTS, critical=critical)
 
     def _keep_telemetry(self, event, now: float) -> None:
-        """For the status tool, whatever the switches say; once per cooldown,
+        """For the status tool, said or not (unimportant events never get here); once per cooldown,
         or a fight would fill the list with 'taking hits'."""
         kept = self._telemetry_kept.get(event.type)
         if kept is not None and now - kept < event.cooldown_s:
@@ -398,8 +440,10 @@ class ScGameEvents(Skill):
         if self._told_for_ship.get("engines_damaged") == self._ship_key():
             del self._told_for_ship["engines_damaged"]
 
-    def _queue(self, reports: list[str], group: str | None, now: float, lead: bool = False) -> None:
-        self._waiting = (self._waiting + [(now, r, group, lead) for r in reports])[-MAX_WAITING:]
+    def _queue(
+        self, reports: list[str], group: str | None, now: float, lead: bool = False, critical: bool = False
+    ) -> None:
+        self._waiting = (self._waiting + [(now, r, group, lead, critical) for r in reports])[-MAX_WAITING:]
         # One reaction at a time and never over the Wingman's voice. What comes
         # meanwhile waits and goes into the next line while it is still fresh:
         # an arrival logs zone, jurisdiction and place within seconds, and a
@@ -408,24 +452,26 @@ class ScGameEvents(Skill):
             return
         self._reaction = asyncio.create_task(self._react_to_waiting())
 
-    def _take_fresh(self) -> tuple[list[str], set[str]]:
-        """The reports still worth a word, and the routine groups among them."""
+    def _take_fresh(self) -> tuple[list[str], set[str], set[str]]:
+        """The reports still worth a word, the routine groups among them, and
+        which of the reports are critical."""
         now = _now()
         gap = self._routine_gap()
         fresh = [
-            (r, g, lead)
-            for t, r, g, lead in self._waiting
+            (r, g, lead, critical)
+            for t, r, g, lead, critical in self._waiting
             if now - t < FOLD_SECONDS
             # Its group was said while this one waited: a login logs the
             # session start and the login a second apart, and the second came
             # while the first line was still being written.
-            and not (g and now - self._routine_spoken.get(g, float("-inf")) < gap)
+            and not (g and not critical and now - self._routine_spoken.get(g, float("-inf")) < gap)
         ]
         self._waiting.clear()
-        fresh.sort(key=lambda item: not item[2])  # Stable: the news first, the rest as it came.
-        reports = list(dict.fromkeys(r for r, _, _ in fresh))[:MAX_REPORTS]
-        groups = {g for r, g, _ in fresh if g and r in reports}
-        return reports, groups
+        # Stable: what the user calls critical first, then the news, the rest as it came.
+        fresh.sort(key=lambda item: (not item[3], not item[2]))
+        reports = list(dict.fromkeys(r for r, _, _, _ in fresh))[:MAX_REPORTS]
+        groups = {g for r, g, _, _ in fresh if g and r in reports}
+        return reports, groups, {r for r, _, _, critical in fresh if critical and r in reports}
 
     def _should_wait(self) -> bool:
         """A voice is playing, or the user is talking to a wingman: holding a
@@ -440,14 +486,14 @@ class ScGameEvents(Skill):
     async def _react_to_waiting(self) -> None:
         while self._waiting:
             while self._should_wait() and any(
-                _now() - t < FOLD_SECONDS for t, _, _, _ in self._waiting
+                _now() - t < FOLD_SECONDS for t, *_ in self._waiting
             ):
                 await asyncio.sleep(0.25)
-            reports, groups = self._take_fresh()
-            if not reports:
-                return
+            reports, groups, critical = self._take_fresh()
             limit = self._max_unanswered()
             if limit and self._unanswered >= limit:
+                reports = [report for report in reports if report in critical]  # These always come through.
+            if not reports:
                 return
             await self._react(reports, groups)
 
@@ -669,7 +715,10 @@ class ScGameEvents(Skill):
 
     def _recent_events(self) -> str:
         log = self.wingman.sc_gamelog
-        events = [e for e in (log.recent(30) if log.available else []) if e.type in _TEMPLATES][:8]
+        events = [
+            e for e in (log.recent(30) if log.available else [])
+            if e.type in _TEMPLATES and self._level(LOG_SWITCH[e.type]) != "unimportant"
+        ][:8]
         entries: list[tuple[datetime | None, str]] = list(self._telemetry_recent)
         for event in events:
             # Not spoken: the main model gets the raw place code too.

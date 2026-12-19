@@ -30,6 +30,7 @@ discovery_keywords:
 property_groups:
   - id: missions
     name: Missions
+    hint: "Per event: Critical info is always said and goes first. Important info is said when the Wingman is free. Reference info is never said on its own, but the Wingman knows it when you ask. Unimportant info is dropped."
     toggle: react_mission
   - id: safety
     name: Zones and safety
@@ -95,57 +96,74 @@ custom_properties:
   - id: react_mission_accepted
     group: missions
     name: Contract accepted
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: &levels
+      - label: Critical info
+        value: critical
+      - label: Important info
+        value: important
+      - label: Reference info
+        value: reference
+      - label: Unimportant info
+        value: unimportant
   - id: react_mission_complete
     group: missions
     name: Contract completed
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_mission_failed
     group: missions
     name: Contract failed
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_mission_withdrawn
     group: missions
     name: Contract withdrawn
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_contract_shared
     group: missions
     name: Contract shared
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_contract_available
     group: missions
     name: Contract available
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_mission_objective_new
     group: missions
     name: New objective
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_objective_complete
     group: missions
     name: Objective completed
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_objective_withdrawn
     group: missions
     name: Objective withdrawn
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_safety
     group: safety
     name: Enabled
@@ -157,40 +175,46 @@ custom_properties:
     group: safety
     name: Armistice zone
     hint: Both entering and leaving armistice zones.
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_restricted_area
     group: safety
     name: Restricted area
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_monitored_space
     group: safety
     name: Monitored space
     hint: Both entering and leaving monitored space.
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_monitored_space_availability
     group: safety
     name: Monitoring offline or restored
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_jurisdiction_change
     group: safety
     name: Jurisdiction changes
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_crimestat_increased
     group: safety
     name: CrimeStat increase
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_health
     group: health
     name: Enabled
@@ -201,33 +225,38 @@ custom_properties:
   - id: react_injury
     group: health
     name: Injuries
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: critical
+    options: *levels
   - id: react_med_bed_heal
     group: health
     name: Medical bed treatment
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_emergency_services
     group: health
     name: Emergency services
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_bleeding
     group: health
     name: Bleeding
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_incapacitated
     group: health
     name: Incapacitation
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: critical
+    options: *levels
   - id: react_ship
     group: ship
     name: Enabled
@@ -238,52 +267,60 @@ custom_properties:
   - id: react_hangar_ready
     group: ship
     name: Hangar ready
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_hangar_queue
     group: ship
     name: Hangar queue
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_ship_boarding
     group: ship
     name: Ship boarding
     hint: Both boarding and leaving a ship.
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_fuel_low
     group: ship
     name: Low fuel
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_vehicle_impounded
     group: ship
     name: Vehicle impounded
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_fatal_collision
     group: ship
     name: Fatal vehicle collision
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_insurance_claim
     group: ship
     name: Insurance claim requests
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_insurance_claim_complete
     group: ship
     name: Insurance claim results
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_money
     group: money
     name: Enabled
@@ -294,75 +331,87 @@ custom_properties:
   - id: react_reward_earned
     group: money
     name: Rewards
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_fined
     group: money
     name: Fines
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_money_sent
     group: money
     name: Money sent
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_shop_buy
     group: money
     name: Shop purchases
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_shop_sell
     group: money
     name: Shop sales
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_transaction_complete
     group: money
     name: Transaction completed
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_commodity_buy
     group: money
     name: Commodity purchase requests
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_commodity_sell
     group: money
     name: Commodity sale requests
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_cargo_transfer
     group: money
     name: Cargo transfer requests
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_refinery_submitted
     group: money
     name: Refinery submission requests
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_refinery_complete
     group: money
     name: Refinery work orders
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_blueprint_received
     group: money
     name: Blueprints received
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_location
     group: location
     name: Enabled
@@ -374,39 +423,45 @@ custom_properties:
     group: location
     name: Location changes
     hint: Arrival and departure notifications.
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_quantum_route_set
     group: location
     name: Quantum route set
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_quantum_calibration_started
     group: location
     name: Quantum calibration started
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_quantum_calibration_complete
     group: location
     name: Quantum calibration completed
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_qt_calibration_complete_group
     group: location
     name: Party member quantum ready
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_qt_arrived
     group: location
     name: Quantum arrival
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_session
     group: session
     name: Enabled
@@ -417,45 +472,52 @@ custom_properties:
   - id: react_user_login
     group: session
     name: Player login
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_session_start
     group: session
     name: Session started
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_join_pu
     group: session
     name: Joined Persistent Universe
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_party_invite
     group: session
     name: Party invitations
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_incoming_call
     group: session
     name: Incoming calls
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_party_membership
     group: session
     name: Party membership changes
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_journal_entry
     group: session
     name: Journal entries
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_telemetry_combat
     group: combat
     name: Enabled
@@ -466,27 +528,31 @@ custom_properties:
   - id: react_tm_shields
     group: combat
     name: Shields low, down and back up
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_under_fire
     group: combat
     name: Taking hits
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: critical
+    options: *levels
   - id: react_tm_locked_on
     group: combat
     name: Locked on
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_countermeasures
     group: combat
     name: Countermeasures low or empty
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_telemetry_ship_alerts
     group: ship_alerts
     name: Enabled
@@ -497,39 +563,45 @@ custom_properties:
   - id: react_tm_power
     group: ship_alerts
     name: Powerplant off and on
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_engines
     group: ship_alerts
     name: Engines damaged or offline
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_weapons
     group: ship_alerts
     name: Weapons without power
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_boost
     group: ship_alerts
     name: Boost depleted
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_hydrogen
     group: ship_alerts
     name: Low hydrogen
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_proximity
     group: ship_alerts
     name: Collision warning
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_telemetry_flight
     group: flight
     name: Enabled
@@ -540,33 +612,38 @@ custom_properties:
   - id: react_tm_landing
     group: flight
     name: Landing and takeoff
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_jump
     group: flight
     name: Quantum jump start and end
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_vehicle
     group: flight
     name: Ship or vehicle boarded
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_gear
     group: flight
     name: Landing gear
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: false
+    value: unimportant
+    options: *levels
   - id: react_tm_quantum_mode
     group: flight
     name: Quantum mode on and off
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: false
+    value: unimportant
+    options: *levels
   - id: react_telemetry_survival
     group: survival
     name: Enabled
@@ -577,21 +654,24 @@ custom_properties:
   - id: react_tm_health
     group: survival
     name: Low health
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: critical
+    options: *levels
   - id: react_tm_down
     group: survival
     name: Down and respawned
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: critical
+    options: *levels
   - id: react_tm_oxygen
     group: survival
     name: Oxygen and air
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_telemetry_body
     group: body
     name: Enabled
@@ -602,21 +682,24 @@ custom_properties:
   - id: react_tm_exhausted
     group: body
     name: Out of breath
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_hunger_thirst
     group: body
     name: Hunger and thirst
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_tm_intoxicated
     group: body
     name: Drunk
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: react_telemetry_wallet
     group: wallet
     name: Enabled
@@ -627,9 +710,10 @@ custom_properties:
   - id: react_tm_wallet
     group: wallet
     name: Wallet balance
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: source_money
     group: sources
     name: Purchases, sales and rewards from
@@ -666,9 +750,10 @@ custom_properties:
   - id: react_tm_location
     group: flight
     name: Location changes
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: source_location
     group: sources
     name: Location from
@@ -683,9 +768,10 @@ custom_properties:
   - id: react_tm_jurisdiction
     group: flight
     name: Jurisdiction changes
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: source_jurisdiction
     group: sources
     name: Jurisdiction from
@@ -700,9 +786,10 @@ custom_properties:
   - id: react_tm_crime_stat
     group: flight
     name: CrimeStat changes
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: source_crime_stat
     group: sources
     name: CrimeStat from
@@ -717,9 +804,10 @@ custom_properties:
   - id: react_tm_objective
     group: flight
     name: Tracked objective changes
-    property_type: boolean
+    property_type: single_select
     required: false
-    value: true
+    value: important
+    options: *levels
   - id: source_objective
     group: sources
     name: Tracked objective from
@@ -755,7 +843,7 @@ custom_properties:
         value: telemetry
   - id: speak_about_events
     name: Speak about events on its own
-    hint: "Off: the Wingman says nothing about the game on its own. It still looks up the game log and the telemetry when you ask or talk about the game. The groups above are then ignored."
+    hint: "Off: the Wingman says nothing about the game on its own. It still looks up the game log and the telemetry when you ask or talk about the game. Only what you set to Critical info is still said."
     property_type: boolean
     required: false
     value: true
