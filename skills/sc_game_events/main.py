@@ -67,7 +67,9 @@ MASTERS = frozenset(_CATEGORIES) | {master for master, _ in telemetry.SWITCHES.v
 """`react_<master>` stays a switch: it turns a whole group on or off."""
 CRITICAL_BY_DEFAULT = frozenset({"injury", "incapacitated", "tm_down", "tm_health", "tm_under_fire"})
 """Danger to life. Also what a switch saved as "on" by an older version means
-for these; keep it in step with default_config.yaml and the 3.3.0 migration."""
+for these; keep it in step with default_config.yaml. Saved switches are read
+as they are (`_level`): 3.3.0 was out before the categories, so its migration
+does not convert them."""
 LOG_SWITCH = {kind: option.removeprefix("notify_") for option, kinds in NOTIFICATION_OPTIONS.items() for kind in kinds}
 TELEMETRY_SWITCH = {kind: switch for switch, (_, kinds) in telemetry.SWITCHES.items() for kind in kinds}
 PROMPT_FILE = Path(__file__).parent / "reaction_prompt.md"
