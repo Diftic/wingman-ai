@@ -1,12 +1,19 @@
 from typing import Optional
 
-from openai import OpenAI
+import httpx
+from openai import APIConnectionError, APITimeoutError, OpenAI
 
 from api.enums import LogType
 from api.interface import LlamaCppSettings
 from services.printr import Printr
+from services.provider_errors import Outage
 
 printr = Printr()
+
+SUPPORT_OUT = (
+    "Your support model server does not answer. Memory and summaries pause until it does. Please check its address in "
+    "the settings."
+)
 
 
 class LlamaCppRemote:
@@ -16,23 +23,42 @@ class LlamaCppRemote:
         self.settings = settings
         self._support_client: Optional[OpenAI] = None
         self._embed_client: Optional[OpenAI] = None
+        self._support_outage = Outage()
         self._init_clients()
 
     def _init_clients(self):
-        """Initialize OpenAI clients pointing at remote llama-server endpoints."""
-        support_url = f"{self.settings.support_remote_host}:{self.settings.support_remote_port}/v1"
-        embed_url = (
-            f"{self.settings.embed_remote_host}:{self.settings.embed_remote_port}/v1"
+        """Initialize OpenAI clients pointing at remote llama-server endpoints.
+
+        A malformed host or port (e.g. a host that already carries a port) makes
+        the OpenAI client raise. That must not take Core down at startup: the
+        user could no longer open the UI to correct it. The broken client stays
+        None and its calls fail with a clear message instead.
+        """
+        self._support_client = self._make_client(
+            "support",
+            self.settings.support_remote_host,
+            self.settings.support_remote_port,
+        )
+        self._embed_client = self._make_client(
+            "embedding",
+            self.settings.embed_remote_host,
+            self.settings.embed_remote_port,
         )
 
-        self._support_client = OpenAI(
-            base_url=support_url,
-            api_key="not-needed",
-        )
-        self._embed_client = OpenAI(
-            base_url=embed_url,
-            api_key="not-needed",
-        )
+    @staticmethod
+    def _make_client(role: str, host: str, port: int) -> Optional[OpenAI]:
+        url = f"{host}:{port}/v1"
+        try:
+            return OpenAI(base_url=url, api_key="not-needed")
+        except Exception as e:
+            # An address the user typed in is a warning, not a bug in Core.
+            printr.print(
+                f"Invalid address for the remote {role} server ({url}): {e}. "
+                "Enter the host without a port (e.g. http://127.0.0.1) and the port separately.",
+                color=LogType.WARNING if isinstance(e, httpx.InvalidURL) else LogType.ERROR,
+                server_only=True,
+            )
+            return None
 
     @staticmethod
     def detect_context_size(host: str, port: int) -> Optional[int]:
@@ -103,6 +129,9 @@ class LlamaCppRemote:
             from services.file import get_prompt
 
             system_prompt = get_prompt("support-default")
+        if self._support_client is None:
+            self._support_outage.failed(SUPPORT_OUT, needs_the_user=True)
+            return SupportResult(text=None)
         try:
             response = self._support_client.chat.completions.create(
                 model="local-model",
@@ -119,6 +148,7 @@ class LlamaCppRemote:
                 ),
             )
             message = response.choices[0].message
+            self._support_outage.worked()
             raw = message.content
             cleaned = self._deduplicate_lines(raw) if raw else None
             reasoning_content = extract_reasoning_content(message)
@@ -151,13 +181,18 @@ class LlamaCppRemote:
                 color=LogType.ERROR,
                 server_only=True,
             )
+            # A refused connection means the server is not running; a slow answer may be the text's fault.
+            self._support_outage.failed(
+                SUPPORT_OUT,
+                needs_the_user=isinstance(e, APIConnectionError) and not isinstance(e, APITimeoutError),
+            )
             return SupportResult(text=None)
 
     def embed(self, texts: list[str]) -> Optional[list[list[float]]]:
         """Generate embeddings via remote llama-server."""
         # Ensure all inputs are non-empty strings (guards against multimodal content lists)
         sanitized = [t if isinstance(t, str) and t.strip() else "" for t in texts]
-        if not any(sanitized):
+        if not any(sanitized) or self._embed_client is None:
             return None
 
         try:
@@ -176,6 +211,8 @@ class LlamaCppRemote:
 
     def is_ready(self) -> bool:
         """Non-blocking connectivity check. Logs warnings but doesn't block."""
+        if self._support_client is None:
+            return False
         try:
             # Quick health check on support endpoint
             self._support_client.models.list()
@@ -191,6 +228,8 @@ class LlamaCppRemote:
         embed test report "not ready" whenever support was unreachable, however
         healthy the embedding server was.
         """
+        if self._embed_client is None:
+            return False
         try:
             self._embed_client.models.list()
             return True

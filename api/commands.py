@@ -13,7 +13,10 @@ from api.interface import (
     AudioFile,
     BenchmarkResult,
     CommandActionConfig,
+    InputBinding,
+    HudProfilesState,
     ScGameLogStatus,
+    ScTelemetryStatus,
     TokenUsage,
 )
 
@@ -55,6 +58,11 @@ class StopRecordingCommand(WebSocketCommandModel):
     command: Literal["stop_recording"] = "stop_recording"
     recording_type: KeyboardRecordingType = KeyboardRecordingType.SINGLE
     recording_device: RecordingDevice = RecordingDevice.KEYBOARD
+    add_key: Optional[str] = None
+    """A key the user picked from a button instead of pressing it: Esc stops
+    the recording and the F keys belong to the app, so neither can be
+    recorded. A single recording becomes this key, a macro gets it appended.
+    Only the names in ``services.command_handler.PICKABLE_KEYS``."""
 
 
 class ClientLoggedInCommand(WebSocketCommandModel):
@@ -103,6 +111,9 @@ class ToastCommand(WebSocketCommandModel):
 class ActionsRecordedCommand(WebSocketCommandModel):
     command: Literal["actions_recorded"] = "actions_recorded"
     actions: list[CommandActionConfig]
+    binding: Optional[InputBinding] = None
+    """For a single recording: the key combination, mouse or joystick button
+    (with the keys held along) as a binding. None for macros."""
 
 
 class VoiceActivationMutedCommand(WebSocketCommandModel):
@@ -117,6 +128,15 @@ class SttVocabularyChangedCommand(WebSocketCommandModel):
 
     command: Literal["stt_vocabulary_changed"] = "stt_vocabulary_changed"
     vocabulary: list[str]
+
+
+class HudProfilesChangedCommand(WebSocketCommandModel):
+    """Sent when the HUD profiles change outside the settings page too: a
+    container dragged in the preview, a config switch that picks another
+    profile, the HUD server starting or stopping."""
+
+    command: Literal["hud_profiles_changed"] = "hud_profiles_changed"
+    state: HudProfilesState
 
 
 class McpStateChangedCommand(WebSocketCommandModel):
@@ -164,12 +184,28 @@ class SubscriptionTokenSavedCommand(WebSocketCommandModel):
     command: Literal["subscription_token_saved"] = "subscription_token_saved"
 
 
+class ActionAnsweredCommand(WebSocketCommandModel):
+    """Sent when a Wingman's question before an action is settled (a spoken or written answer, a button on any
+    client), so the client takes its Yes and No buttons away."""
+
+    command: Literal["action_answered"] = "action_answered"
+    proposal_id: str
+
+
 class ScGameLogStateChangedCommand(WebSocketCommandModel):
     """Sent when the Star Citizen log reader starts, stops, finds a Game.log
     or gets new rules, and when the rules cannot be updated."""
 
     command: Literal["sc_gamelog_state_changed"] = "sc_gamelog_state_changed"
     status: ScGameLogStatus
+
+
+class ScTelemetryStateChangedCommand(WebSocketCommandModel):
+    """Sent when Star Citizen's telemetry connects, goes live, drops, or the
+    pilot changes ships."""
+
+    command: Literal["sc_telemetry_state_changed"] = "sc_telemetry_state_changed"
+    status: ScTelemetryStatus
 
 
 class AudioLibraryPlaybackFinishedCommand(WebSocketCommandModel):

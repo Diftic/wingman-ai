@@ -9,6 +9,10 @@ The parsing, the rules language and the state come from Mallachi's SC Log
 Reader skill. What changed with the move into Core: one reader instead of one
 per Wingman, the state lives in memory, and new rules take effect without a
 restart.
+
+While the dev-mode telemetry simulator stands in for the game, it stands in for the game's log as well
+(`simulate`): skills read the simulated log's state and events and get its new events, the real log's stay
+with the reader and its history, and nothing simulated goes there.
 """
 
 from __future__ import annotations
@@ -16,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import inspect
 import json
 import sqlite3
 import threading
@@ -29,6 +32,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from api.enums import LogType
 from api.interface import ScGameLogMaintainer, ScGameLogStatus
+from services.event_subscribers import Subscriber
 from services.file import get_generated_files_dir
 from services.printr import Printr
 from services.sc_gamelog.history import EventHistory
@@ -47,8 +51,6 @@ POLL_SECONDS = 0.25
 IDLE_SECONDS = 2.0
 """Between looks while no environment has a Game.log."""
 RECENT_EVENTS = 200
-SUBSCRIBER_QUEUE = 256
-CALLBACK_TIMEOUT_SECONDS = 30
 DATA_DIR_NAME = "sc_gamelog"
 
 # Top-level fields of a state row that belong to the event, next to its data.
@@ -81,39 +83,19 @@ class GameEvent:
     """True for events read from the log's history when the reader started."""
 
 
-class _Subscriber:
-    """One callback with its own queue, so a slow or failing skill never
-    holds up the others or the reader."""
-
-    def __init__(self, event_type: str, callback: Callable, loop) -> None:
-        self.event_type = event_type
-        self.callback = callback
-        self.queue: asyncio.Queue = asyncio.Queue(maxsize=SUBSCRIBER_QUEUE)
-        self.failures = 0
-        self.task = loop.create_task(self._run())
-
-    def wants(self, event: GameEvent) -> bool:
-        return self.event_type == "*" or self.event_type == event.type
-
-    def offer(self, event: GameEvent) -> None:
-        if self.queue.full():
-            self.queue.get_nowait()  # Drop the oldest; stale news is worth least.
-        self.queue.put_nowait(event)
-
-    async def _run(self) -> None:
-        name = getattr(self.callback, "__qualname__", repr(self.callback))
-        while True:
-            event = await self.queue.get()
-            try:
-                result = self.callback(event)
-                if inspect.isawaitable(result):
-                    await asyncio.wait_for(result, CALLBACK_TIMEOUT_SECONDS)
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # A skill's bug must not stop delivery.
-                self.failures += 1
-                if self.failures in (1, 10, 100):
-                    _log(f"{name} failed on {event.type} ({self.failures}x): {error!r}")
+def game_events(rows: list[dict], event, environment: str, catching_up: bool) -> list[GameEvent]:
+    """The events skills see for the state rows one log record produced."""
+    return [
+        GameEvent(
+            type=row["event_type"],
+            status=row["status"],
+            time=event.source_timestamp,
+            environment=environment,
+            data=MappingProxyType({**row["data"], **{k: row[k] for k in _ROW_EXTRAS if k in row}}),
+            catching_up=catching_up,
+        )
+        for row in rows
+    ]
 
 
 class ScGameLogService:
@@ -146,10 +128,13 @@ class ScGameLogService:
         self._tails: dict[str, LogTail] = {}
         self._states: dict[str, State] = {}
         self._recent: deque[GameEvent] = deque(maxlen=RECENT_EVENTS)
-        self._subscribers: list[_Subscriber] = []
+        self._subscribers: list[Subscriber] = []
         self._game_path = ""
         self._error: Optional[str] = None
         self._found: tuple[str, ...] = ()
+        self._stand_in = None
+        """The telemetry simulator (simulator_control.SimulatorController) while it stands in for the game."""
+        self._stand_in_loop: Optional[asyncio.AbstractEventLoop] = None
 
     # --- lifecycle ----------------------------------------------------------
 
@@ -221,11 +206,46 @@ class ScGameLogService:
         self._found = ()
         await self._publish_status()
 
+    # --- the simulator in the game's place ------------------------------------
+
+    def simulate(self, stand_in) -> None:
+        """Skills read the simulated Game.log instead of the game's (`stand_in.gamelog()` gives its state and its
+        recent events, newest first), or the game's again (None). Runs on the event loop. The real log is read on
+        meanwhile; its events wait in its state and history and reach no skill, so they never see two games."""
+        self._stand_in = stand_in
+        self._stand_in_loop = asyncio.get_running_loop() if stand_in is not None else None
+
+    @property
+    def simulated(self) -> bool:
+        return self._stand_in is not None
+
+    def deliver_simulated(self, events: list[GameEvent]) -> None:
+        """The simulated log's new events, to the subscribers as the game's would go. From any thread; dropped
+        unless the simulator stands in for the game."""
+        loop = self._stand_in_loop
+        if self._stand_in is None or loop is None or not events:
+            return
+        try:
+            loop.call_soon_threadsafe(self._deliver, list(events), True)
+        except RuntimeError:  # the loop closed while Core shut down
+            pass
+
     # --- what skills read ---------------------------------------------------
 
     @property
+    def available(self) -> bool:
+        """The reader runs, or the simulator stands in for the game and its log."""
+        return self.running or self.simulated
+
+    @property
     def active_environment(self) -> Optional[str]:
-        """The environment whose log has the newest event."""
+        """The environment whose log has the newest event; the simulator's while it stands in for the game."""
+        stand_in = self._stand_in
+        if stand_in is not None:
+            return stand_in.gamelog()[0].get("environment")
+        return self._game_environment()
+
+    def _game_environment(self) -> Optional[str]:
         with self._lock:
             newest = [
                 (state.data["last_source_timestamp"], env == "LIVE", env)
@@ -235,7 +255,14 @@ class ScGameLogService:
         return max(newest)[2] if newest else None
 
     def state(self, environment: Optional[str] = None) -> Optional[dict]:
-        env = environment or self.active_environment
+        """The active environment's state, or that of the one named. While the simulator stands in for the game,
+        the simulated log's (unless a game environment is named)."""
+        stand_in = self._stand_in
+        if stand_in is not None:
+            state = stand_in.gamelog()[0]
+            if environment is None or environment == state.get("environment"):
+                return state
+        env = environment or self._game_environment()
         with self._lock:
             state = self._states.get(env) if env else None
             if state is None:
@@ -245,10 +272,14 @@ class ScGameLogService:
         return public
 
     def recent(self, limit: int = 10, types: Optional[set[str]] = None) -> list[GameEvent]:
-        """The newest events first, history included."""
-        with self._lock:
-            events = list(self._recent)
-        events.reverse()
+        """The newest events first, history included; the simulated log's while the simulator stands in."""
+        stand_in = self._stand_in
+        if stand_in is not None:
+            events = list(stand_in.gamelog()[1])
+        else:
+            with self._lock:
+                events = list(self._recent)
+            events.reverse()
         if types:
             events = [event for event in events if event.type in types]
         return events[: max(0, limit)]
@@ -257,7 +288,7 @@ class ScGameLogService:
         """Call `callback(event)` for every live event of this type ("*" for
         all). Returns the function that unsubscribes."""
         loop = self._loop or asyncio.get_running_loop()
-        subscriber = _Subscriber(event_type, callback, loop)
+        subscriber = Subscriber(event_type, callback, loop, _log)
         self._subscribers.append(subscriber)
 
         def off() -> None:
@@ -281,7 +312,7 @@ class ScGameLogService:
             game_path=self._game_path,
             game_path_found=looks_like_game_folder(self._game_path),
             environments=list(self._found),
-            active_environment=self.active_environment,
+            active_environment=self._game_environment(),
             rules_version=rules.version if rules else "",
             rules_revision=rules.revision if rules else 0,
             rules_downloaded=bool(rules and rules.source == "downloaded"),
@@ -401,25 +432,16 @@ class ScGameLogService:
         except sqlite3.Error as error:
             _log(f"history write failed: {error!r}")
 
-        events = [
-            GameEvent(
-                type=row["event_type"],
-                status=row["status"],
-                time=event.source_timestamp,
-                environment=tail.environment,
-                data=MappingProxyType(
-                    {**row["data"], **{k: row[k] for k in _ROW_EXTRAS if k in row}}
-                ),
-                catching_up=history,
-            )
-            for row in rows
-        ]
+        events = game_events(rows, event, tail.environment, history)
         with self._lock:
             self._recent.extend(events)
         return events
 
-    def _deliver(self, events: list[GameEvent]) -> None:
-        """Runs on the event loop."""
+    def _deliver(self, events: list[GameEvent], simulated: bool = False) -> None:
+        """Runs on the event loop. Only the events of the log that stands for the game: the simulated one's while
+        the simulator stands in, the game's otherwise."""
+        if simulated != self.simulated:
+            return
         for event in events:
             if event.catching_up:
                 continue

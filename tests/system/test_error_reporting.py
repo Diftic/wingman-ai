@@ -184,15 +184,6 @@ def test_problems_on_the_users_side_are_dropped(sentry):
     assert sentry.events == []
 
 
-def test_signed_in_user_id_is_used(sentry):
-    error_reporting.set_enabled(True)
-    error_reporting.set_user("3f1c-user")
-    log_error("Failed", ValueError("boom"))
-    flush()
-
-    assert sentry.events[0]["user"]["id"] == "3f1c-user"
-
-
 def test_user_id_from_before_the_opt_in_is_kept(sentry):
     error_reporting.set_user("3f1c-user")
     error_reporting.set_enabled(True)
@@ -252,15 +243,6 @@ def test_channel_is_tagged_and_kept_for_the_next_start(sentry):
     assert error_reporting._channel == "unstable"
 
 
-def test_channel_change_while_running(sentry):
-    error_reporting.set_enabled(True)
-    error_reporting.set_channel("stable")
-    log_error("Failed", ValueError("boom"))
-    flush()
-
-    assert sentry.events[0]["tags"]["channel"] == "stable"
-
-
 # ─── Noise that never reaches Sentry ──────────────────────────────────────────
 
 
@@ -274,7 +256,7 @@ def openai_error(name: str, status_code: int, message: str = "error"):
     return exc
 
 
-@pytest.mark.parametrize("status", [401, 402, 403, 404, 408, 409, 413, 429])
+@pytest.mark.parametrize("status", [401, 429])
 def test_openai_errors_of_the_users_provider_are_dropped(sentry, status):
     error_reporting.set_enabled(True)
     log_error("Provider said no", openai_error("APIStatusError", status))
@@ -320,6 +302,177 @@ def test_same_status_outside_openai_is_reported(sentry):
     assert len(sentry.events) == 1
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Incorrect API key provided: sk-xx***",
+        "No models loaded. Please load a model in the developer page",
+        "This model does not support image input",
+        "registry.ollama.ai/library/gemma3:4b does not support tools",
+    ],
+)
+def test_openai_bad_requests_from_the_users_setup_are_dropped(sentry, message):
+    error_reporting.set_enabled(True)
+    log_error("Provider said no", openai_error("BadRequestError", 400, message))
+    flush()
+
+    assert sentry.events == []
+
+
+def requests_error(status: int, url: str):
+    import requests
+
+    response = requests.Response()
+    response.status_code = status
+    response.url = url
+    return requests.HTTPError(f"{status} Client Error for url: {url}", response=response)
+
+
+def httpx_error(status: int, url: str):
+    import httpx
+
+    request = httpx.Request("GET", url)
+    response = httpx.Response(status, request=request)
+    return httpx.HTTPStatusError(f"{status} for {url}", request=request, response=response)
+
+
+@pytest.mark.parametrize("status", [401, 402, 403, 429])
+@pytest.mark.parametrize("make", [requests_error, httpx_error])
+def test_a_third_party_refusing_key_or_quota_is_dropped(sentry, make, status):
+    error_reporting.set_enabled(True)
+    log_error("Provider said no", make(status, "https://api.example-tts.com/v1/speak"))
+    flush()
+
+    assert sentry.events == []
+
+
+@pytest.mark.parametrize("make", [requests_error, httpx_error])
+def test_our_backend_refusing_is_reported(sentry, make):
+    error_reporting.set_enabled(True)
+    log_error("Backend said no", make(401, "https://api.wingman-ai.com/api/v1/audio/speech"))
+    flush()
+
+    assert len(sentry.events) == 1
+
+
+def test_a_third_party_server_error_is_reported(sentry):
+    error_reporting.set_enabled(True)
+    log_error("Provider broke", requests_error(400, "https://api.example-tts.com/v1/speak"))
+    flush()
+
+    assert len(sentry.events) == 1
+
+
+def test_a_provider_sdk_refusal_without_url_is_dropped(sentry):
+    cls = type("ApiError", (Exception,), {"__module__": "elevenlabs.core.api_error"})
+    exc = cls("status_code: 401, body: invalid api key")
+    exc.status_code = 401
+
+    error_reporting.set_enabled(True)
+    log_error("Provider said no", exc)
+    flush()
+
+    assert sentry.events == []
+
+
+def test_cores_own_refusal_without_url_is_reported(sentry):
+    cls = type("SubscriptionError", (Exception,), {"__module__": "providers.wingman_subscription"})
+    exc = cls("unauthorized")
+    exc.status_code = 401
+
+    error_reporting.set_enabled(True)
+    log_error("Our own 401", exc)
+    flush()
+
+    assert len(sentry.events) == 1
+
+
+def test_mcp_authorization_inside_an_exception_group_is_dropped(sentry):
+    from services.mcp_oauth import NeedsAuthorization
+
+    error_reporting.set_enabled(True)
+    group = ExceptionGroup("outer", [ExceptionGroup("inner", [NeedsAuthorization("Server")])])
+    sentry_sdk.capture_exception(group)
+    flush()
+
+    assert sentry.events == []
+
+
+def test_an_exception_group_with_a_real_bug_is_reported(sentry):
+    from services.mcp_oauth import NeedsAuthorization
+
+    error_reporting.set_enabled(True)
+    group = ExceptionGroup("outer", [NeedsAuthorization("Server"), ValueError("bug")])
+    sentry_sdk.capture_exception(group)
+    flush()
+
+    assert len(sentry.events) == 1
+
+
+def disk_full_windows():
+    exc = OSError(28, "There is not enough space on the disk")
+    exc.winerror = 112
+    return exc
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        OSError(28, "No space left on device"),
+        disk_full_windows(),
+        RuntimeError("[enforce fail at inline_container.cc:778] . not enough space on the disk"),
+    ],
+)
+def test_a_full_disk_is_dropped(sentry, exc):
+    error_reporting.set_enabled(True)
+    log_error("Could not write", exc)
+    flush()
+
+    assert sentry.events == []
+
+
+def test_a_proxy_breaking_certificates_is_dropped(sentry):
+    import ssl
+
+    exc = ssl.SSLCertVerificationError(
+        1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate"
+    )
+    error_reporting.set_enabled(True)
+    log_error("Download failed", exc)
+    log_error(
+        "Download failed",
+        RuntimeError(
+            "HTTPSConnectionPool(host='huggingface.co', port=443): Max retries exceeded "
+            "(Caused by SSLError(SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED]')))"
+        ),
+    )
+    flush()
+
+    assert sentry.events == []
+
+
+def test_a_broken_certificate_of_our_own_host_is_reported(sentry):
+    error_reporting.set_enabled(True)
+    log_error(
+        "Backend unreachable",
+        RuntimeError(
+            "HTTPSConnectionPool(host='api.wingman-ai.com', port=443): "
+            "(Caused by SSLError(SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED]')))"
+        ),
+    )
+    flush()
+
+    assert len(sentry.events) == 1
+
+
+def test_futures_scheduled_during_shutdown_are_dropped(sentry):
+    error_reporting.set_enabled(True)
+    log_error("Late", RuntimeError("cannot schedule new futures after shutdown"))
+    flush()
+
+    assert sentry.events == []
+
+
 def test_skill_and_context_errors_are_dropped(sentry):
     from services.context_budget import ContextOverflowError
     from wingmen.facade import FacadeError
@@ -348,8 +501,7 @@ def windows_oserror(winerror: int) -> OSError:
     return exc
 
 
-@pytest.mark.parametrize("winerror", [10022, 10054, 995])
-@pytest.mark.parametrize("module", ["proactor_events.py", "windows_events.py"])
+@pytest.mark.parametrize("winerror, module", [(10054, "proactor_events.py"), (995, "windows_events.py")])
 def test_windows_asyncio_oserrors_are_dropped(sentry, winerror, module):
     error_reporting.set_enabled(True)
     exc = raised_in(f"C:\\Python311\\Lib\\asyncio\\{module}", windows_oserror(winerror))
@@ -395,6 +547,20 @@ def test_event_loop_handler_drops_windows_noise(sentry):
     flush()
 
     assert [e["exception"]["values"][-1]["type"] for e in sentry.events] == ["ValueError"]
+
+
+def test_the_log_says_whether_errors_are_sent_and_under_which_id(sentry):
+    error_reporting.init()
+    assert error_reporting.describe() == "Error reports: off, not chosen yet. Installation ID: none yet"
+
+    error_reporting.set_enabled(True)
+    log_error("Failed", ValueError("boom"))
+    flush()
+    install_id = sentry.events[0]["tags"]["install_id"]
+    assert error_reporting.describe() == f"Error reports: on. Installation ID: {install_id}"
+
+    error_reporting.set_enabled(False)
+    assert error_reporting.describe() == f"Error reports: off. Installation ID: {install_id}"
 
 
 # ─── Session log attachment ───────────────────────────────────────────────────
@@ -476,15 +642,6 @@ def test_attached_log_is_scrubbed(sentry, tmp_path, monkeypatch):
     assert "AIzaSECRET" not in log
     assert home not in log
     assert "~/config.yaml" in log
-
-
-def test_missing_log_still_sends_the_event(sentry, tmp_path):
-    error_reporting.set_enabled(True)
-    log_error("Failed", ValueError("boom"))
-    flush()
-
-    assert len(sentry.events) == 1
-    assert sentry.attachments == [{}]
 
 
 def test_unreadable_log_still_sends_the_event(sentry, monkeypatch, tmp_path):

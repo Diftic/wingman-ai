@@ -12,12 +12,26 @@ import keyboard.keyboard as keyboard
 import mouse.mouse as mouse
 
 from api.enums import LogType
-from api.interface import CommandConfig, WingmanConfig
+from api.interface import CommandConfig, CommandKeyboardConfig, WingmanConfig
 from services.audio_library import AudioLibrary
 from services.name_match import without_name, words_of
 from services.printr import Printr
 
 printr = Printr()
+
+
+POWER_CUTS = frozenset({"v_power_set_off", "v_power_set_thrusters_off"})
+"""Game actions that are not sent to a ship in the air: a hovering ship without power falls. A sequence of several
+steps sends them only to a ship on the ground, because nobody watches each step. A command of its own may also cut
+power in space, where a ship goes dark and drifts, but not above a planet."""
+INPUT_FALLBACK = frozenset(
+    {"NOT_ALLOWED", "PLAYER_REQUIRED", "DISCONNECTED", "UNKNOWN_ACTION", "UNAVAILABLE", "UNAUTHENTICATED"}
+)
+"""Results of a Star Citizen action after which the key or mouse input of the same step runs instead: the game could
+not be asked at all (game actions off, no connection, the passphrase refused, gone in a patch), or the command was
+started by a skill, not by the player, and only its keys may run. Not after the game said no on purpose (too fast, a
+menu, on foot) or did not answer in time (it may have acted): a key or click would then act twice or do something
+else, like open the inventory on foot."""
 
 
 def _command_has_effective_actions(command: CommandConfig) -> bool:
@@ -30,7 +44,8 @@ def _command_has_effective_actions(command: CommandConfig) -> bool:
         if not action:
             continue
         if (
-            action.keyboard is not None
+            action.sc_action is not None
+            or action.keyboard is not None
             or action.mouse is not None
             or action.joystick is not None
             or action.audio is not None
@@ -40,6 +55,92 @@ def _command_has_effective_actions(command: CommandConfig) -> bool:
         ):
             return True
     return False
+
+
+def _needs_game_actions(command: CommandConfig) -> bool:
+    """True if a step is a Star Citizen action without a key or click to fall back on. Such a command only runs
+    with game actions allowed, see execute_action."""
+    return any(
+        action and action.sc_action is not None and action.keyboard is None and action.mouse is None
+        for action in command.actions or []
+    )
+
+
+def needs_confirmation(command: CommandConfig) -> bool:
+    """The player is asked before this command, every time: they want it so, or a game action in it is final."""
+    from services.sc_telemetry.service import ASK_FIRST
+
+    return bool(command.confirm) or any(
+        action and action.sc_action is not None and action.sc_action.action_name in ASK_FIRST
+        for action in command.actions or []
+    )
+
+
+def _plays_by_strokes(config: CommandKeyboardConfig) -> bool:
+    """A combination recorded since 3.2.12 carries an extended flag per key
+    and is played key by key with it, so Right Ctrl stays Right Ctrl. A single
+    key and everything recorded before keep the old way exactly. Numpad keys
+    and keys known only by name (negative codes) also keep it."""
+    keys = config.keys
+    if not keys or len(keys) < 2:
+        return False
+    return all(
+        key.scan_code is not None and key.scan_code > 0 and not key.name.startswith("num ")
+        for key in keys
+    )
+
+
+def _play_strokes(config: CommandKeyboardConfig) -> None:
+    keys = config.keys
+
+    def down():
+        for key in keys:
+            keyboard.direct_event(key.scan_code, 0 + int(key.extended))
+
+    def up():
+        for key in reversed(keys):
+            keyboard.direct_event(key.scan_code, 2 + int(key.extended))
+
+    if config.press == config.release:
+        down()
+        time.sleep(config.hold or 0.1)
+        up()
+    elif config.press:
+        down()
+    else:
+        up()
+
+
+class ActionFailure(str):
+    """A tool result that must never produce an executed history entry. `reason`: why, in plain words, when known."""
+
+    reason = ""
+
+    def __new__(cls, text: str, reason: str = ""):
+        failure = super().__new__(cls, text)
+        failure.reason = reason
+        return failure
+
+
+class KeyFallback(str):
+    """The tool result of a command that names a state but was done with its key, because the game could not be
+    asked. The key may only toggle, so the model is told not to claim the state. The history carries this text
+    instead of "OK"."""
+
+
+KEY_FALLBACK_NOTE = (
+    "Sent as a key press, not as the game's own action. The key may only toggle, so whether it is on or off now "
+    "is not known: say that it was switched, not which state it is in."
+)
+
+
+class ActionRejected(Exception):
+    """End the action sequence without reporting success. `status` says why: a game status
+    (TriggerGameActionStatus or gRPC), PLAYER_REQUIRED, or PROPOSED when the player was asked instead."""
+
+    def __init__(self, message: str, status: str = ""):
+        super().__init__(message)
+        self.status = status
 
 
 class CommandExecutor:
@@ -53,11 +154,15 @@ class CommandExecutor:
         on_reset_history,  # async callable: reset_conversation_history
         on_add_forced_commands=None,  # async callable: add_forced_assistant_command_calls
         on_execute_skill_action=None,  # async (skill_name, function_name, parameters) -> (func_resp, instant_resp)
+        propose=None,
+        on_refused=None,  # async (label, status) -> the line that says why it did not run
     ):
         self.config = config
         self.audio_library = audio_library
         self.wingman_name = wingman_name
         self.on_reset_history = on_reset_history
+        self.propose = propose
+        self.on_refused = on_refused
         self.on_add_forced_commands = on_add_forced_commands
         self.on_execute_skill_action = on_execute_skill_action
 
@@ -83,9 +188,9 @@ class CommandExecutor:
     async def try_instant_activation(self, transcript: str) -> tuple[str, bool]:
         result = await self._execute_instant_activation_command(transcript)
         if result:
-            commands, instant_responses = result
-            if self.on_add_forced_commands is not None:
-                await self.on_add_forced_commands(commands)
+            commands, instant_responses, results = result
+            if commands and self.on_add_forced_commands is not None:
+                await self.on_add_forced_commands(commands, results)
             # execute_command already folds the skill_action instant_response (or the command's
             # static response) into its returned instant_response, so use that here. This lets a
             # @command_action's spoken result play on instant activation (no LLM roundtrip).
@@ -104,7 +209,7 @@ class CommandExecutor:
 
     async def _execute_instant_activation_command(
         self, transcript: str
-    ) -> tuple[list[CommandConfig], list[str]] | None:
+    ) -> tuple[list[CommandConfig], list[str], dict[str, str]] | None:
         if not self.config.commands:
             return None
         try:
@@ -140,11 +245,17 @@ class CommandExecutor:
 
             commands = commands_by_phrase[phrase]
             instant_responses = []
+            completed = []
+            results = {}
             for command in commands:
                 instant_resp, _func_resp = await self.execute_command(command, True)
+                if not isinstance(_func_resp, ActionFailure):
+                    completed.append(command)
+                if isinstance(_func_resp, KeyFallback):
+                    results[command.name] = _func_resp
                 instant_responses.append(instant_resp)
 
-            return commands, instant_responses
+            return completed, instant_responses, results
         except Exception as e:
             await printr.print_async(
                 f"Error during instant activation in Wingman '{self.wingman_name}': {str(e)}",
@@ -163,13 +274,14 @@ class CommandExecutor:
 
         try:
             skill_results: list[tuple[str, str]] = []
+            by_key = False
             if len(command.actions or []) == 0:
                 await printr.print_async(
                     f"No actions found for command: {command.name}",
                     color=LogType.WARNING,
                 )
             else:
-                skill_results = await self.execute_action(command)
+                skill_results, by_key = await self._play(command)
                 await printr.print_async(
                     f"Executed {'instant' if is_instant else 'AI'} command: {command.name}",
                     color=LogType.COMMAND,
@@ -194,14 +306,32 @@ class CommandExecutor:
                 if skill_func_responses
                 else (command.additional_context or "OK")
             )
+            if by_key:
+                function_response = KeyFallback(f"{function_response} {KEY_FALLBACK_NOTE}")
             return instant_response, function_response
+        except ActionRejected as error:
+            from services.action_speech import reason_for
+
+            if error.status == "PROPOSED":
+                printr.print(f"{command.name}: {error}", server_only=True)
+                return None, ActionFailure(
+                    "It did not run yet: the user is asked to confirm it right after this. Do not mention it."
+                )
+            await printr.print_async(str(error), color=LogType.WARNING)
+            # Never a raw status in the speakers: a model call words it (instant_response stays empty), and on
+            # instant activation, where no model answers, the Wingman says it in character.
+            spoken = None
+            if is_instant and self.on_refused and error.status:
+                spoken = await self.on_refused(command.name, error.status)
+            reason = reason_for(error.status) if error.status else str(error)
+            return spoken, ActionFailure(f"It did not run: {reason}.", reason)
         except Exception as e:
             await printr.print_async(
                 f"Error executing command '{command.name}' for Wingman '{self.wingman_name}': {str(e)}",
                 color=LogType.ERROR,
             )
             printr.print(traceback.format_exc(), color=LogType.ERROR, server_only=True)
-            return None, "ERROR DURING PROCESSING"
+            return None, ActionFailure("ERROR DURING PROCESSING")
 
     # ───────────────── Tool definition ───────────────────────── #
 
@@ -210,16 +340,21 @@ class CommandExecutor:
 
         A force-instant command is the user saying "only on that exact phrase"
         and must never be chosen by meaning; one without effective actions has
-        nothing to trigger. Shared with the System One path so the two can
-        never be offered different lists.
+        nothing to trigger, and one that needs Star Citizen's game actions
+        could only be refused while they are switched off. Shared with the
+        System One path so the two can never be offered different lists.
         """
         if not self.config.commands:
             return []
+        from services.sc_telemetry.service import ScTelemetryService
+
+        game_actions = ScTelemetryService().actions_possible
         return [
             command
             for command in self.config.commands
             if (not command.force_instant_activation)
             and _command_has_effective_actions(command)
+            and (game_actions or not _needs_game_actions(command))
         ]
 
     def get_tool_definition(self) -> dict | None:
@@ -258,10 +393,16 @@ class CommandExecutor:
                 # the system prompt's ACTIONS rules the default model fired a
                 # command on 0 of 27 such sentences instead of 3, gpt-4.1-mini
                 # on 9 instead of 13, and every real order still went through.
+                # The last sentence, measured 2026-12-21 on gpt-4.1-mini with the
+                # Star Citizen commands that name a state: "Power down the ship"
+                # ran Main Power Off alone in 8 of 8 turns instead of 3 of 8 (the
+                # others added Shields, Thrusters and Weapons Off), and "Shields
+                # up, weapons hot" still ran both in 16 of 16.
                 "description": (
                     "Presses the keys of one of the commands below. Only when the user "
                     "asks for this action now, never for a plan, a destination or "
-                    "something already done."
+                    "something already done. One command per request, unless the "
+                    "user names several things to do."
                 ),
                 "parameters": {
                     "type": "object",
@@ -280,10 +421,29 @@ class CommandExecutor:
     # ───────────────── Action dispatch ────────────────────────── #
 
     async def execute_action(self, command: CommandConfig) -> list[tuple[str, str]]:
-        if not command or not command.actions:
-            return []
+        return (await self._play(command))[0]
 
+    async def _play(self, command: CommandConfig) -> tuple[list[tuple[str, str]], bool]:
+        """Runs the steps. Returns what skill actions answered, and whether a step that sets a state in the game
+        was done with its key instead (KeyFallback)."""
+        if not command or not command.actions:
+            return [], False
+
+        from services.action_origin import ask_after_turn, player_confirmed, player_initiated
+
+        # CIG's SDK terms: the player controls each action. Only game actions are bound by them; keys, clicks and
+        # everything else run whoever starts the command, also as the fallback of a game action (INPUT_FALLBACK).
+        unasked = needs_confirmation(command) and not player_confirmed()
+        if unasked or not player_initiated() and _needs_game_actions(command):
+            if ask_after_turn(command):
+                raise ActionRejected("Waiting for player confirmation.", "PROPOSED")
+            if self.propose and await self.propose(command):
+                raise ActionRejected("Waiting for player confirmation.", "PROPOSED")
+            raise ActionRejected(
+                "This command needs a deliberate player request.", "NOT_CONFIRMED" if unasked else "PLAYER_REQUIRED"
+            )
         collected: list[tuple[str, str]] = []
+        by_key = False
 
         def contains_numpad_key(hotkey: str) -> bool:
             if not hotkey:
@@ -291,111 +451,131 @@ class CommandExecutor:
             tokens = hotkey.lower().split("+")
             return any(token.startswith("num ") for token in tokens)
 
-        try:
-            for action in command.actions:
-                if action.keyboard:
-                    if action.keyboard.hotkey_codes and not contains_numpad_key(
-                        action.keyboard.hotkey
+        for action in command.actions:
+            use_inputs = True
+            if action.sc_action:
+                from services.sc_telemetry.service import ScTelemetryService
+                if action.sc_action.action_name in POWER_CUTS:
+                    state = ScTelemetryService().state() or {}
+                    ship = state.get("vehicle")
+                    over_planet = bool((state.get("derived") or {}).get("in_planet_frame"))
+                    if ship is not None and not ship["landed"] and (len(command.actions) > 1 or over_planet):
+                        raise ActionRejected("The ship is not on the ground.", "NOT_LANDED")
+                result = await ScTelemetryService().trigger(action.sc_action.action_name, action.sc_action.hold_ms)
+                if result == "OK":
+                    # A key or mouse input in the same step is the fallback for when the game cannot be asked;
+                    # it would act twice.
+                    use_inputs = False
+                elif (action.keyboard or action.mouse) and result in INPUT_FALLBACK:
+                    printr.print(
+                        f"Command '{command.name}': {action.sc_action.action_name} not sent through the game ({result}), "
+                        "using its fallback input instead.",
+                        server_only=True,
+                    )
+                    # An action that toggles says so in the command's name. One that sets a state does not.
+                    by_key = by_key or "toggle" not in action.sc_action.action_name
+                else:
+                    raise ActionRejected(f"Star Citizen refused {action.sc_action.action_name}: {result}", result)
+            if not use_inputs:
+                pass
+            elif action.keyboard and _plays_by_strokes(action.keyboard):
+                _play_strokes(action.keyboard)
+            elif action.keyboard:
+                if action.keyboard.hotkey_codes and not contains_numpad_key(
+                    action.keyboard.hotkey
+                ):
+                    code = action.keyboard.hotkey_codes
+                else:
+                    code = action.keyboard.hotkey
+
+                if action.keyboard.press == action.keyboard.release:
+                    hold = action.keyboard.hold or 0.1
+                    if (
+                        action.keyboard.hotkey_codes
+                        and len(action.keyboard.hotkey_codes) == 1
+                        and not contains_numpad_key(action.keyboard.hotkey)
                     ):
-                        code = action.keyboard.hotkey_codes
-                    else:
-                        code = action.keyboard.hotkey
-
-                    if action.keyboard.press == action.keyboard.release:
-                        hold = action.keyboard.hold or 0.1
-                        if (
-                            action.keyboard.hotkey_codes
-                            and len(action.keyboard.hotkey_codes) == 1
-                            and not contains_numpad_key(action.keyboard.hotkey)
-                        ):
-                            keyboard.direct_event(
-                                action.keyboard.hotkey_codes[0],
-                                0 + (1 if action.keyboard.hotkey_extended else 0),
-                            )
-                            time.sleep(hold)
-                            keyboard.direct_event(
-                                action.keyboard.hotkey_codes[0],
-                                2 + (1 if action.keyboard.hotkey_extended else 0),
-                            )
-                        else:
-                            keyboard.press(code)
-                            time.sleep(hold)
-                            keyboard.release(code)
-                    else:
-                        if (
-                            action.keyboard.hotkey_codes
-                            and len(action.keyboard.hotkey_codes) == 1
-                            and not contains_numpad_key(action.keyboard.hotkey)
-                        ):
-                            keyboard.direct_event(
-                                action.keyboard.hotkey_codes[0],
-                                (0 if action.keyboard.press else 2)
-                                + (1 if action.keyboard.hotkey_extended else 0),
-                            )
-                        else:
-                            keyboard.send(
-                                code,
-                                action.keyboard.press,
-                                action.keyboard.release,
-                            )
-
-                if action.mouse:
-                    # On Linux the mouse library needs root: it raises
-                    # ImportError on first use. A setup problem, told to the
-                    # user outside the except so it is not reported as a bug.
-                    mouse_denied = False
-                    try:
-                        if action.mouse.move_to:
-                            x, y = action.mouse.move_to
-                            mouse.move(x, y)
-
-                        if action.mouse.move:
-                            x, y = action.mouse.move
-                            mouse.move(x, y, absolute=False, duration=0.5)
-
-                        if action.mouse.scroll:
-                            mouse.wheel(action.mouse.scroll)
-
-                        if action.mouse.button:
-                            if action.mouse.hold:
-                                mouse.press(button=action.mouse.button)
-                                time.sleep(action.mouse.hold)
-                                mouse.release(button=action.mouse.button)
-                            else:
-                                mouse.click(button=action.mouse.button)
-                    except ImportError:
-                        mouse_denied = True
-                    if mouse_denied:
-                        await printr.print_async(
-                            f"Command '{command.name}' of wingman '{self.wingman_name}' could not use the mouse: mouse actions on Linux need root or uinput access.",
-                            color=LogType.ERROR,
+                        keyboard.direct_event(
+                            action.keyboard.hotkey_codes[0],
+                            0 + (1 if action.keyboard.hotkey_extended else 0),
                         )
-                        return collected
+                        time.sleep(hold)
+                        keyboard.direct_event(
+                            action.keyboard.hotkey_codes[0],
+                            2 + (1 if action.keyboard.hotkey_extended else 0),
+                        )
+                    else:
+                        keyboard.press(code)
+                        time.sleep(hold)
+                        keyboard.release(code)
+                else:
+                    if (
+                        action.keyboard.hotkey_codes
+                        and len(action.keyboard.hotkey_codes) == 1
+                        and not contains_numpad_key(action.keyboard.hotkey)
+                    ):
+                        keyboard.direct_event(
+                            action.keyboard.hotkey_codes[0],
+                            (0 if action.keyboard.press else 2)
+                            + (1 if action.keyboard.hotkey_extended else 0),
+                        )
+                    else:
+                        keyboard.send(
+                            code,
+                            action.keyboard.press,
+                            action.keyboard.release,
+                        )
 
-                if action.write:
-                    keyboard.write(action.write)
+            if action.mouse and use_inputs:
+                # On Linux the mouse library needs root: it raises
+                # ImportError on first use. A setup problem, told to the
+                # user outside the except so it is not reported as a bug.
+                mouse_denied = False
+                try:
+                    if action.mouse.move_to:
+                        x, y = action.mouse.move_to
+                        mouse.move(x, y)
 
-                if action.wait:
-                    time.sleep(action.wait)
+                    if action.mouse.move:
+                        x, y = action.mouse.move
+                        mouse.move(x, y, absolute=False, duration=0.5)
 
-                if action.audio:
-                    await self.audio_library.handle_action(
-                        action.audio, self.config.sound.volume
+                    if action.mouse.scroll:
+                        mouse.wheel(action.mouse.scroll)
+
+                    if action.mouse.button:
+                        if action.mouse.hold:
+                            mouse.press(button=action.mouse.button)
+                            time.sleep(action.mouse.hold)
+                            mouse.release(button=action.mouse.button)
+                        else:
+                            mouse.click(button=action.mouse.button)
+                except ImportError:
+                    mouse_denied = True
+                if mouse_denied:
+                    await printr.print_async(
+                        f"Command '{command.name}' of wingman '{self.wingman_name}' could not use the mouse: mouse actions on Linux need root or uinput access.",
+                        color=LogType.ERROR,
                     )
+                    return collected, by_key
 
-                if action.skill_action and self.on_execute_skill_action:
-                    func_resp, instant_resp = await self.on_execute_skill_action(
-                        action.skill_action.skill_name,
-                        action.skill_action.function_name,
-                        action.skill_action.parameters or {},
-                    )
-                    collected.append((func_resp, instant_resp))
+            if action.write:
+                keyboard.write(action.write)
 
-            return collected
-        except Exception as e:
-            await printr.print_async(
-                f"Error executing actions of command '{command.name}' for wingman '{self.wingman_name}': {str(e)}",
-                color=LogType.ERROR,
-            )
-            printr.print(traceback.format_exc(), color=LogType.ERROR, server_only=True)
-            return []
+            if action.wait:
+                time.sleep(action.wait)
+
+            if action.audio:
+                await self.audio_library.handle_action(
+                    action.audio, self.config.sound.volume
+                )
+
+            if action.skill_action and self.on_execute_skill_action:
+                func_resp, instant_resp = await self.on_execute_skill_action(
+                    action.skill_action.skill_name,
+                    action.skill_action.function_name,
+                    action.skill_action.parameters or {},
+                )
+                collected.append((func_resp, instant_resp))
+
+        return collected, by_key

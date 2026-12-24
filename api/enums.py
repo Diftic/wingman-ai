@@ -1,4 +1,4 @@
-from enum import Enum
+from enum import Enum, IntEnum
 from pydantic import BaseModel
 
 
@@ -75,6 +75,7 @@ class CommandTag(Enum):
     UNAUTHORIZED = "unauthorized"
     CONFIG_LOADED = "config_loaded"
     SECRET_SAVED = "secret_saved"
+    BINDING_UNBOUND = "binding_unbound"
 
 
 class CustomPropertyType(Enum):
@@ -209,6 +210,27 @@ class ScGameLogRulesProblem(Enum):
     """The published rules need a newer Wingman."""
 
 
+class ScTelemetryState(Enum):
+    """What Star Citizen's telemetry stream is doing (services/sc_telemetry)."""
+
+    OFF = "off"
+    """Switched off in the settings, or the user does not play Star Citizen."""
+    UNAVAILABLE = "unavailable"
+    """This build of Wingman cannot read it: gRPC or protobuf is missing."""
+    WAITING = "waiting"
+    """Nothing answers: the game is not running, or runs without telemetry."""
+    PASSPHRASE_MISSING = "passphrase_missing"
+    PASSPHRASE_WRONG = "passphrase_wrong"
+    PASSPHRASE_PENDING = "passphrase_pending"
+    GAME_WITHOUT_TELEMETRY = "game_without_telemetry"
+    """The game runs, but its Game.log shows no telemetry. Enable Game Telemetry in the game options."""
+    CONNECTED = "connected"
+    """The game answers but sends no frames: menus or loading."""
+    LIVE = "live"
+    INCOMPATIBLE = "incompatible"
+    """The game answers, but not in the shape Wingman knows: a game patch changed it."""
+
+
 class SkillRequirement(Enum):
     """A Core service a skill needs switched on in the settings.
 
@@ -217,9 +239,11 @@ class SkillRequirement(Enum):
     """
 
     HUD_SERVER = "hud_server"
-    """The HUD (settings.hud_server). Runs on Windows only."""
+    """The HUD (settings.hud_server). Runs on Windows, macOS and Linux with X11."""
     SC_GAMELOG = "sc_gamelog"
     """The Star Citizen log reader (settings.sc_gamelog)."""
+    SC_TELEMETRY = "sc_telemetry"
+    """Star Citizen's telemetry stream (settings.sc_telemetry)."""
 
 
 class StarCitizenFeatureKind(Enum):
@@ -227,6 +251,17 @@ class StarCitizenFeatureKind(Enum):
 
     SKILL = "skill"
     MCP = "mcp"
+
+
+class HudAlign(Enum):
+    """Where a HUD container sits inside its area when its content is shorter."""
+
+    TOP = "top"
+    """Sticks to the top edge of the area and grows down."""
+    CENTER = "center"
+    """Stays in the middle of the area and grows up and down."""
+    BOTTOM = "bottom"
+    """Sticks to the bottom edge of the area and grows up."""
 
 
 class LocalAiMode(Enum):
@@ -246,6 +281,21 @@ class LocalAiMode(Enum):
     CLOUD = "cloud"
     LOCAL = "local"
     SERVER = "server"
+
+
+class DecisionModelProvider(Enum):
+    """Who answers the decision model's questions.
+
+    All three take TypeSafe's System One request unchanged, so switching is a
+    different URL, key and model name, nothing else.
+    """
+
+    WINGMAN_PRO = "wingman_pro"
+    """The default: the plan pays and the backend picks the model."""
+    OPENROUTER = "openrouter"
+    """The user's own OpenRouter key and any decision model OpenRouter lists."""
+    SERVER = "server"
+    """A System One server the user runs: oMLX, local-jev, opendecider."""
 
 
 class ConversationProvider(Enum):
@@ -312,6 +362,19 @@ class WingmanProTtsProvider(Enum):
     # stored value is unknown and no template value is at hand.
     INWORLD = "inworld"
     AZURE = "azure"
+
+
+class SpeechPriority(IntEnum):
+    """Who may talk over whom on the shared speakers. Lower is more
+    important. See services/speech_priority.py."""
+
+    ANSWER = 0
+    """What the user asked for: answers, the filler line, command responses."""
+    EVENT = 1
+    """Said on the wingman's own initiative about something that happened:
+    a game event, a timer. Waits for the user and for answers."""
+    BACKGROUND = 2
+    """Atmosphere such as radio chatter. Never talks over anything."""
 
 
 class McpTransportType(Enum):
@@ -429,6 +492,10 @@ class ScGameLogRulesProblemEnumModel(BaseEnumModel):
     sc_gamelog_rules_problem: ScGameLogRulesProblem
 
 
+class ScTelemetryStateEnumModel(BaseEnumModel):
+    sc_telemetry_state: ScTelemetryState
+
+
 class SkillRequirementEnumModel(BaseEnumModel):
     skill_requirement: SkillRequirement
 
@@ -437,8 +504,16 @@ class StarCitizenFeatureKindEnumModel(BaseEnumModel):
     star_citizen_feature_kind: StarCitizenFeatureKind
 
 
+class HudAlignEnumModel(BaseEnumModel):
+    hud_align: HudAlign
+
+
 class LocalAiModeEnumModel(BaseEnumModel):
     local_ai_mode: LocalAiMode
+
+
+class DecisionModelProviderEnumModel(BaseEnumModel):
+    decision_model_provider: DecisionModelProvider
 
 
 class SpokenLanguageEnumModel(BaseEnumModel):
@@ -472,9 +547,12 @@ ENUM_TYPES = {
     "RecordingDevice": RecordingDeviceModel,
     "CoreState": CoreStateEnumModel,
     "LocalAiMode": LocalAiModeEnumModel,
+    "DecisionModelProvider": DecisionModelProviderEnumModel,
     "ScGameLogRulesProblem": ScGameLogRulesProblemEnumModel,
+    "ScTelemetryState": ScTelemetryStateEnumModel,
     "SkillRequirement": SkillRequirementEnumModel,
     "StarCitizenFeatureKind": StarCitizenFeatureKindEnumModel,
+    "HudAlign": HudAlignEnumModel,
     "SpokenLanguage": SpokenLanguageEnumModel,
     "PocketTtsQuality": PocketTtsQualityEnumModel,
     "ImageStyle": ImageStyleEnumModel,

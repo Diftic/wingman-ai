@@ -5,7 +5,7 @@ import os
 import wave
 from os import path
 from time import perf_counter
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from typing import Callable
 import numpy as np
 import soundfile as sf
@@ -18,6 +18,8 @@ from services.audio.resample import RateConverter
 from services.file import get_writable_dir
 from services.printr import Printr
 from services.pub_sub import PubSub
+from services.speech_priority import SpeechPriority, current_speech, must_yield
+from services.user_activity import user_activity
 from services.sound_effects import (
     get_additional_layer_file,
     get_streaming_gain_boost,
@@ -37,9 +39,17 @@ class AudioPlayer:
         on_playback_finished: Callable[[str], None],
     ) -> None:
         self.is_playing = False
+        # Counts every playback that starts, so a caller can tell whether the
+        # one still playing is still its own.
+        self.playback_count = 0
+        # How important the playback running now is (services/speech_priority).
+        self.playing_priority = SpeechPriority.ANSWER
         self.event_queue = event_queue
         self.event_loop = None
         self.stream = None
+        # Stopping a stream and closing it at the same time fails on macOS
+        # (AUHAL err -50): stop_playback stops, the playback thread closes.
+        self.stream_lock = Lock()
         self.raw_stream = None
         self.wingman_name = ""
         self.playback_events = PubSub()
@@ -150,15 +160,27 @@ class AudioPlayer:
         self.is_playing = True
 
         # Create and start the audio stream
-        self.stream = sd.OutputStream(
+        done = Event()
+        stream = sd.OutputStream(
             samplerate=sample_rate,
             channels=channels,
             blocksize=device_blocksize(sample_rate),
             callback=callback,
-            finished_callback=finished_callback,
+            finished_callback=done.set,
         )
-        self.stream.start()
-        sd.sleep(int(len(audio) / sample_rate * 1000))
+        self.stream = stream
+        stream.start()
+        # PortAudio reports the end on its audio thread, where closing the
+        # stream fails on macOS ("cannot do in current context"). So close it
+        # here, once it ran out or was stopped.
+        done.wait()
+        with self.stream_lock:
+            stream.close()
+        # A newer playback may own the player by now: leave its state alone.
+        if self.stream is stream:
+            self.stream = None
+            if finished_callback:
+                finished_callback()
 
     async def stop_playback(self):
         # The cancel hotkey calls this whether or not anything plays, and a held
@@ -168,13 +190,23 @@ class AudioPlayer:
             self.is_playing or self.stream is not None or self.raw_stream is not None
         )
 
-        if self.stream is not None:
-            self.stream.stop()
-            self.stream = None
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            with self.stream_lock:
+                try:
+                    stream.stop()
+                except sd.PortAudioError:
+                    pass  # ran out and closed in the meantime
 
-        if self.raw_stream is not None:
-            self.raw_stream.stop()
-            self.raw_stream = None
+        # Detach before stopping: a streaming TTS may be inside write() on its
+        # own thread, and that write fails once the stream stops. Detached
+        # first, the writer sees it was stopped on purpose (elevenlabs.py).
+        raw_stream, self.raw_stream = self.raw_stream, None
+        if raw_stream is not None:
+            try:
+                raw_stream.stop()
+            except sd.PortAudioError:
+                pass  # its writer closed it in the meantime
 
         self.is_playing = False
         if was_playing:
@@ -194,6 +226,18 @@ class AudioPlayer:
             self.raw_stream.start()
         self.is_playing = True
 
+    def _claim(self) -> bool:
+        """Whether the speech about to start may start now; marks it yielded
+        when not. Called where the playback would stop the one running."""
+        slot = current_speech.get()
+        priority = slot.priority if slot else SpeechPriority.ANSWER
+        if must_yield(priority, self.is_playing, self.playing_priority, user_activity.busy):
+            if slot:
+                slot.yielded = True
+            return False
+        self.playing_priority = priority
+        return True
+
     async def play_with_effects(
         self,
         input_data: bytes | tuple,
@@ -208,6 +252,8 @@ class AudioPlayer:
         else:
             raise TypeError("Invalid input type for stream_with_effects")
 
+        if not self._claim():
+            return
         if self.is_playing:
             await self.stop_playback()
 
@@ -243,9 +289,6 @@ class AudioPlayer:
             pass
 
         def finished_callback():
-            if self.stream is not None:
-                self.stream.close()
-                self.stream = None
             self.is_playing = False
             if self.event_queue is not None and callable(self.on_playback_finished):
                 finished_event = (self.on_playback_finished, wingman_name)
@@ -260,6 +303,7 @@ class AudioPlayer:
         playback_thread.start()
 
         self.is_playing = True
+        self.playback_count += 1
         self.wingman_name = wingman_name
 
         await self.notify_playback_started(wingman_name)
@@ -470,6 +514,10 @@ class AudioPlayer:
         queued. A provider that makes audio barely faster than real time
         otherwise runs dry at its first pause and the speakers click.
         """
+        # Decided before the device opens: a line that must wait does not
+        # touch the output at all.
+        if not self._claim():
+            return
         buffer = bytearray()
         # The loop below appends while PortAudio's thread takes from the front.
         # Without the lock, and with the front taken by rebinding the name
@@ -607,6 +655,7 @@ class AudioPlayer:
 
             self.raw_stream = stream
             self.is_playing = True
+            self.playback_count += 1
             # stop_playback() reports "finished" with self.wingman_name, so it
             # must track the raw-stream playback too, not just start_playback().
             self.wingman_name = wingman_name

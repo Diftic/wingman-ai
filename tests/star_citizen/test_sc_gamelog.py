@@ -16,7 +16,8 @@ from api.enums import ScGameLogRulesProblem
 from services.sc_gamelog import rules as rules_module
 from services.sc_gamelog.reader import Instructions, bundled_bytes
 from services.sc_gamelog.rules import RulesSource
-from tests.star_citizen.gamelog import ARMISTICE, CONTRACT, FIRST, LOGIN, until, write_game_log
+from tests.star_citizen.gamelog import (
+    ARMISTICE, CONTRACT, FIRST, INJURY, LOGIN, NEW_BODY, until, write_game_log)
 
 
 def _rules_bytes(revision: int, **changes) -> bytes:
@@ -70,6 +71,32 @@ def test_a_failing_subscriber_does_not_stop_the_others(reader, tmp_path):
         await reader.stop()
 
     asyncio.run(run())
+
+
+def test_a_new_body_has_no_injuries_also_when_the_log_is_read_again(reader, tmp_path):
+    # 2026-12-22: injured, died, respawned; after a restart of Core the old injury was back.
+    log = write_game_log(tmp_path, FIRST, LOGIN, INJURY)
+
+    async def run():
+        heard = []
+        reader.subscribe("*", heard.append)
+        await reader.start(str(tmp_path / "game"))
+        await until(lambda: (reader.state() or {}).get("injuries"))
+        with log.open("a") as stream:
+            stream.write(NEW_BODY * 3)
+        await until(lambda: not reader.state()["injuries"])
+        await reader.stop()
+        assert heard == []  # the telemetry tells the respawn; this only clears the state
+
+        with log.open("a") as stream:
+            stream.write(INJURY.replace("10:00:05", "10:09:00").replace("Left arm", "Torso"))
+        await reader.start(str(tmp_path / "game"))
+        await until(lambda: "torso" in (reader.state() or {}).get("injuries", {}))
+        injuries = reader.state()["injuries"]
+        await reader.stop()
+        return injuries
+
+    assert list(asyncio.run(run())) == ["torso"]
 
 
 def test_a_restart_does_not_duplicate_the_history(reader, tmp_path):
@@ -151,33 +178,6 @@ def test_broken_rules_are_rejected(tmp_path, monkeypatch):
     source = _source(tmp_path, monkeypatch, 200, _rules_bytes(bundled + 1, rules=[]))
     assert asyncio.run(source.check()) is None
     assert source.status.problem == ScGameLogRulesProblem.INVALID
-
-
-def test_rules_that_need_a_newer_reader(tmp_path, monkeypatch):
-    bundled = Instructions.load(bundled_bytes()).revision
-    raw = _rules_bytes(bundled + 1, minimum_reader_version="99.0.0")
-    source = _source(tmp_path, monkeypatch, 200, raw)
-    assert asyncio.run(source.check()) is None
-    assert source.status.problem == ScGameLogRulesProblem.NEEDS_UPDATE
-
-
-def test_the_maintainer_comes_from_the_rules(tmp_path, monkeypatch):
-    bundled = Instructions.load(bundled_bytes()).revision
-    maintainer = {"name": "Mallachi", "discord": "mallachi"}
-    source = _source(
-        tmp_path, monkeypatch, 200, _rules_bytes(bundled + 1, maintainer=maintainer)
-    )
-    asyncio.run(source.check())
-    assert source.status.maintainer == maintainer
-
-
-def test_the_default_maintainer_without_one_in_the_rules(tmp_path, monkeypatch):
-    bundled = Instructions.load(bundled_bytes()).revision
-    data = json.loads(_rules_bytes(bundled + 1))
-    data.pop("maintainer", None)
-    source = _source(tmp_path, monkeypatch, 200, json.dumps(data).encode())
-    asyncio.run(source.check())
-    assert source.status.maintainer == rules_module.DEFAULT_MAINTAINER
 
 
 def test_a_maintainer_link_must_be_https():

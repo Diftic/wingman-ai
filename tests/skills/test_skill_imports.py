@@ -19,14 +19,11 @@ ALLOWED_PREFIXES = (
     "skills.skill_base",
     "services.skill_local_ai",       # SamplingPreset
     "services.benchmark",            # type hint of the legacy execute_tool
-    "services.image_generation",     # image helpers next to ai.generate_image
+    "services.image_generation",     # image helpers: generate_image, vision
     "wingmen.wingman_context",       # TYPE_CHECKING only
 )
 
 EXCEPTIONS = {
-    # Core's own HUD clients: the facade's hud has no images, timers, progress.
-    "hud": ("hud_server.", "services.file", "services.printr"),
-    "mic_status": ("hud_server.",),
     # Prompt file shipped in templates/prompts.
     "radio_chatter": ("services.file",),
     # Maintained by UEX; own data dir, console logging and secret handling.

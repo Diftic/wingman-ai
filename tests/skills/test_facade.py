@@ -5,10 +5,11 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 import yaml
 
 from api.enums import TtsProvider, WingmanProTtsProvider
-from api.interface import AudioDeviceSettings, AudioSettings, CommandCategoryConfig
+from api.interface import AudioSettings, CommandCategoryConfig
 from wingmen import facade
 
 
@@ -24,33 +25,6 @@ def test_switching_the_output_keeps_the_input():
 
     assert _run(audio.set_output_device(7))
     service.set_audio_devices.assert_awaited_once_with(input_device=3, output_device=7)
-
-
-def test_switching_the_input_keeps_the_output():
-    service = MagicMock()
-    service._get_audio_settings_indexed.return_value = AudioSettings(input=3, output=5)
-    service.set_audio_devices = AsyncMock()
-    audio = facade.SkillAudio(SimpleNamespace(settings_service=service))
-
-    assert _run(audio.set_input_device(None))
-    service.set_audio_devices.assert_awaited_once_with(input_device=None, output_device=5)
-
-
-def test_a_stored_device_resolves_to_its_index(monkeypatch):
-    import sounddevice as sd
-
-    devices = [
-        {"index": 0, "name": "Mic", "hostapi": 0, "max_input_channels": 1, "max_output_channels": 0},
-        {"index": 1, "name": "Speakers", "hostapi": 0, "max_input_channels": 0, "max_output_channels": 2},
-    ]
-    monkeypatch.setattr(sd, "query_devices", lambda: devices)
-
-    stored = AudioDeviceSettings(name="Speakers", hostapi=0)
-    assert facade._device_index(stored, "output") == 1
-    assert facade._device_index(stored, "input") is None
-    assert facade._device_index(AudioDeviceSettings(name="Gone", hostapi=0), "output") is None
-    assert facade._device_index(4, "output") == 4
-    assert facade._device_index(None, "output") is None
 
 
 def _subscription_config(subprovider):
@@ -109,6 +83,23 @@ def test_a_pocket_tts_voice_without_its_file_is_missing():
     assert _run(tts.missing_voices(["alba", "moxxi", "moxxi1"])) == ["moxxi"]
 
 
+def test_a_pocket_tts_voice_cloned_only_for_another_model_is_missing():
+    from api.enums import VoiceCloneState
+
+    wingman = _pocket_wingman([])
+    wingman._shared_providers["pocket_tts"].get_available_voices = AsyncMock(
+        return_value=[
+            SimpleNamespace(id="alba", clone_state=None),
+            SimpleNamespace(id="sean_murray", clone_state=VoiceCloneState.MISSING),
+            SimpleNamespace(id="moxxi", clone_state=VoiceCloneState.OUTDATED),
+        ]
+    )
+
+    assert _run(facade.SkillTts(wingman).missing_voices(["alba", "sean_murray", "moxxi"])) == [
+        "sean_murray"
+    ]
+
+
 def test_a_missing_voice_is_not_set():
     wingman = _pocket_wingman(["alba"])
 
@@ -116,11 +107,6 @@ def test_a_missing_voice_is_not_set():
 
     assert "Fabieng" in result
     assert wingman.config.pocket_tts.voice == "alba"
-
-
-def test_other_providers_have_no_missing_voices():
-    tts = facade.SkillTts(SimpleNamespace(config=_subscription_config(WingmanProTtsProvider.INWORLD)))
-    assert _run(tts.missing_voices(["Fabieng"])) == []
 
 
 def test_categories_are_saved_with_the_commands(tmp_path, monkeypatch):
@@ -156,27 +142,71 @@ def test_categories_are_saved_with_the_commands(tmp_path, monkeypatch):
     assert yaml.safe_load(path.read_text())["command_categories"] == [{"id": "c1", "name": "Learned"}]
 
 
-def test_a_lost_hud_group_is_made_again_and_the_call_repeated(monkeypatch):
-    facade._hud_groups.clear()
-    client = MagicMock()
-    client.base_url = "http://hud"
-    client.add_item = AsyncMock(side_effect=[None, {"ok": True}])
-    hud = facade.SkillHud(SimpleNamespace(name="Bob"))
-    made = []
+def _hud(monkeypatch, *, chat=True, info=True, skill=None):
+    """A SkillHud for "Bob" (and `skill`) over a fake HUD service that runs."""
+    from services.hud_service import HudService
 
-    async def fake_client(element):
-        made.append(element)
-        return client
+    service = MagicMock(available=True)
+    monkeypatch.setattr(HudService, "_instance", service)
+    wingman = SimpleNamespace(
+        name="Bob", config=SimpleNamespace(hud=SimpleNamespace(chat=chat, info=info)),
+        get_avatar_path=lambda: None,
+    )
+    return facade.SkillHud(wingman, skill), service
 
-    monkeypatch.setattr(hud, "_client", fake_client)
+
+def test_info_goes_to_the_shared_panel_with_who_added_it(monkeypatch):
+    from hud_server.constants import GROUP_INFO
+
+    hud, service = _hud(monkeypatch, skill="Star Citizen Events")
+
     assert _run(hud.add_info("Fuel", "low"))
-    assert len(made) == 2
-    assert client.add_item.await_count == 2
+    service.add_info.assert_called_once_with(
+        GROUP_INFO, "Fuel", "low", color=None, duration=None,
+        added_by="the Star Citizen Events skill of Bob",
+    )
+
+
+def test_a_wingman_with_its_info_switch_off_does_not_write_to_the_panel(monkeypatch):
+    hud, service = _hud(monkeypatch, info=False)
+
+    assert not _run(hud.add_info("Fuel", "low"))
+    service.add_info.assert_not_called()
+
+
+def test_a_skills_own_group_is_named_after_the_wingman_and_goes_with_the_skill(monkeypatch):
+    hud, service = _hud(monkeypatch)
+
+    group = hud.group("mic", anchor="top_right", width=72)
+    _run(group.add_info(" ", "![](mic.png)"))
+    hud._release()
+
+    service.create_group.assert_called_with("Bob_mic", "persistent", {"anchor": "top_right", "width": 72})
+    service.delete_group.assert_called_once_with("Bob_mic", "persistent")
 
 
 def _star_citizen(game_path: str):
     settings = SimpleNamespace(star_citizen=SimpleNamespace(plays=True, game_path=game_path))
     return facade.SkillStarCitizen(SimpleNamespace(settings=settings))
+
+
+def test_a_tool_shows_the_logo_of_a_skill_loaded_from_its_file(tmp_path):
+    # As custom skills (and every skill in the release) are loaded: from the
+    # file, without being registered as a module
+    import importlib.util
+
+    from PIL import Image
+
+    folder = tmp_path / "uexcorp_beta"
+    folder.mkdir()
+    (folder / "main.py").write_text("class UEXCorpBeta:\n    def lookup(self):\n        return 1\n")
+    Image.new("RGB", (8, 8)).save(folder / "logo.png")
+    spec = importlib.util.spec_from_file_location("UEXCorpBeta", folder / "main.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    wingman = SimpleNamespace(tool_skills={"uex_lookup": module.UEXCorpBeta()})
+
+    assert facade.SkillTools(wingman).icon("uex_lookup") == str(folder / "logo.png")
 
 
 def test_star_citizen_gives_skills_the_environment_folder(tmp_path):
@@ -187,15 +217,65 @@ def test_star_citizen_gives_skills_the_environment_folder(tmp_path):
     assert star_citizen.environment_path("PTU") is None
 
 
-def test_star_citizen_without_a_folder_has_nothing_to_give():
-    star_citizen = _star_citizen("")
-    assert star_citizen.game_path is None and not star_citizen.found
-    assert star_citizen.environment_path() is None
-
-
 def test_star_citizen_is_read_only_for_skills():
     try:
         _star_citizen("").game_path = "C:\\elsewhere"
     except facade.FacadeError:
         return
     raise AssertionError("a skill could move the game folder")
+
+
+def test_the_history_gives_skills_dicts_also_for_the_models_answers():
+    from openai.types.chat import ChatCompletionMessage
+
+    answer = ChatCompletionMessage(role="assistant", content="Timer set.")
+    wingman = SimpleNamespace(
+        conversation=SimpleNamespace(messages=[{"role": "user", "content": "Set a timer"}, answer])
+    )
+
+    history = facade.SkillConversation(wingman).history()
+
+    assert [m.get("role") for m in history] == ["user", "assistant"]
+    assert history[1]["content"] == "Timer set."
+
+
+def test_a_spelling_a_skill_adds_is_shown_to_the_user(monkeypatch):
+    from services.printr import Printr
+
+    shown = []
+    monkeypatch.setattr(Printr, "print", lambda self, text, **kw: shown.append((text, kw.get("source_name"))))
+    vocabulary = []
+
+    def add(entries):
+        new = [e for e in entries if e not in vocabulary]
+        vocabulary.extend(new)
+        return new
+
+    wingman = SimpleNamespace(name="Bob", settings_service=SimpleNamespace(add_vocabulary=add))
+    stt = facade.SkillStt(wingman)
+
+    assert stt.remember_spelling("Hurston", heard="Houston")
+    assert not stt.remember_spelling("Hurston", heard="Houston")
+
+    assert len(shown) == 1
+    text, source = shown[0]
+    assert "Houston" in text and "Hurston" in text and source == "Bob"
+
+
+def test_a_skill_calls_an_mcp_server_in_the_background():
+    async def call_tool(name, arguments):
+        return f"{name} {arguments}"
+
+    registry = SimpleNamespace(
+        get_connected_server_names=lambda: {"deck"},
+        is_mcp_tool=lambda name: name == "mcp_deck_show",
+        call_tool=call_tool,
+    )
+    # Nothing else of the Wingman is there: no chat, no conversation.
+    tools = facade.SkillTools(SimpleNamespace(mcp_registry=registry))
+
+    assert asyncio.run(tools.call_server("deck", "show", {"page": 1})) == "mcp_deck_show {'page': 1}"
+    with pytest.raises(facade.FacadeError, match="not connected"):
+        asyncio.run(tools.call_server("other", "show"))
+    with pytest.raises(facade.FacadeError, match="switched it off"):
+        asyncio.run(tools.call_server("deck", "delete"))

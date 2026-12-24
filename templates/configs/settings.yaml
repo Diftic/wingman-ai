@@ -3,15 +3,35 @@ audio: {}
 streamer_mode: false
 show_token_count: false
 filler_responses: true
+# Windows: input for games that run as administrator. null follows the update
+# channel (on for internal and unstable, off for production).
+elevated_input: null
 # How the text is rewritten before a voice reads it: abbreviations, units and
 # numbers are spelled out in the spoken language. Your own rules win; presets
 # are bundled lists per game (templates/pronunciation).
 pronunciation:
   rules: []
   presets:
+    - wingman
     - star_citizen
-cancel_tts_key: "shift+y"
-cancel_tts_joystick_button: null
+# Stop a wingman mid-answer ("shut up"): keys, mouse or joystick buttons.
+cancel_tts_bindings:
+  - device: keyboard
+    keys:
+      - name: shift
+        scan_code: null
+        extended: false
+      - name: "y"
+        scan_code: null
+        extended: false
+# Push-to-talk for every wingman: hold it and say the wingman's name.
+# The period key, known by its place on the keyboard so every layout finds it.
+global_ptt_bindings:
+  - device: keyboard
+    keys:
+      - name: "."
+        scan_code: null
+        extended: false
 stt:
   # Which provider transcribes what you say: parakeet (on this machine, or
   # on a server of yours) or wingman_pro (the subscription's cloud service).
@@ -31,11 +51,24 @@ stt:
     # Empty until you fill it in.
     host: ""
     port: 9876
+    # The model name the server expects. A server with several models wants
+    # its own id, e.g. parakeet-tdt-0.6b-v3. An API key goes into the secret
+    # "parakeet".
+    model: parakeet
   parakeet_config:
     temperature: 0.0
 voice_activation:
   enabled: false
-  mute_toggle_key: "shift+x"
+  # Switch the microphone on and off while voice activation is on.
+  mute_toggle_bindings:
+    - device: keyboard
+      keys:
+        - name: shift
+          scan_code: null
+          extended: false
+        - name: x
+          scan_code: null
+          extended: false
   # How easily the voice detector opens: 0 needs a clear voice, 1 opens on a
   # whisper. Applies to push-to-talk too, where it trims silence off the clip.
   sensitivity: 0.5
@@ -112,29 +145,84 @@ llama_cpp:
   support_remote_port: 49152
   embed_remote_host: "http://127.0.0.1"
   embed_remote_port: 49153
-system_one:
+decision_model:
   # The decision model in front of the main model: faster, cheaper and unable
-  # to answer outside the options it is given. Which model serves it comes from
-  # the subscription. Off means every decision is taken the way it was before.
+  # to answer outside the options it is given. Off means every decision is
+  # taken the way it was before.
   # Off by default: whoever wants it switches it on under Settings.
   enabled: false
+  # Who answers: wingman_pro (the Wingman Subscription; the plan picks the
+  # model, recommended), openrouter (your key, the secret "openrouter") or
+  # server (your own server with TypeSafe's Jev API at /v1/systemone; its key,
+  # if any, is the secret "decision_model_server"). In our tests local models
+  # on a server decided clearly worse than Jev.
+  provider: wingman_pro
+  openrouter:
+    model: "~typesafe/jev-latest"
+  server:
+    # e.g. http://127.0.0.1:8000/v1 for oMLX
+    endpoint: ""
+    model: ""
   # Ask which command a request means before the main model is asked anything.
   # The keypress lands after 0.48 s instead of 1.13 s; a request that is not a
   # command costs 0.46 s and changes nothing.
   commands: true
+  # Pick the Wingman for a sentence from the global push-to-talk key that
+  # names none, when no Wingman has the star.
+  wingman_choice: true
+  # Confirm the game names speech recognition corrects ("cutless" to Cutlass).
+  vocabulary: true
+  # Let skills ask it: UEX Corp, Spotify, the HUD and others.
+  skills: true
 # The one language you and your Wingmen speak: en, de, fr, es, it or pt,
 # or "other" with the language in other_language (code, name, english_name).
 # Answer language, voice model and speech recognition all follow it.
 spoken_language: en
 other_language: null
 hud_server:
-  enabled: false
+  enabled: true
   host: "127.0.0.1"
   port: 7862
   framerate: 60
   layout_margin: 20
   layout_spacing: 15
   screen: 1
+# Layout and look of the HUD. The default profile applies to every config no
+# other profile lists under `configs`. Areas are pixels on the HUD screen.
+hud_profiles:
+  - id: default
+    name: Default
+    is_default: true
+    configs: []
+    chat:
+      x1: 20
+      y1: 20
+      x2: 420
+      y2: 520
+      align: center
+    info:
+      x1: 20
+      y1: 540
+      x2: 420
+      y2: 1040
+      align: center
+    style:
+      font_size: 16
+      font_family: Segoe UI
+      accent_color: "#00aaff"
+      bg_color: "#1e212b"
+      bg_opacity: 100
+      text_color: "#f0f0f0"
+      border_radius: 12
+      content_padding: 16
+      opacity: 85
+      typewriter_effect: true
+    max_display_time: 5
+    audio_stop_delay: 1
+    display_tool_names: false
+    user_name: ""
+    chat_flow: false
+    restore_info_items: true
 # Star Citizen for every feature that needs the game. plays is the answer
 # from the setup after the first start, null until the user gave it.
 # game_path is the folder that holds LIVE, PTU and so on.
@@ -146,3 +234,12 @@ star_citizen:
 # On, it waits for a Game.log at almost no cost.
 sc_gamelog:
   enabled: true
+# Enable Game Telemetry in Star Citizen. Use the same loopback port here.
+# Off until the player agrees in the client that game data may go to their
+# cloud models and speech services.
+sc_telemetry:
+  enabled: false
+  port: 2942
+  confirmation_seconds: 15
+  # Game actions through the telemetry API, always only on the player's own order.
+  actions: false

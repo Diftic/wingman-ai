@@ -14,6 +14,12 @@ import requests
 
 from api.enums import LogType
 from api.interface import LlamaCppSettings
+from services.llama_server_assets import (
+    LLAMA_SERVER_ASSETS,
+    LLAMA_SERVER_CUDA_RUNTIME,
+    LLAMA_SERVER_VERSION,
+    download_url,
+)
 from services.printr import Printr
 
 printr = Printr()
@@ -33,6 +39,11 @@ def _is_retryable_download_error(error: Exception) -> bool:
     if status is not None and 400 <= status < 500 and status != 429:
         return False
     return True
+
+MODELS_R2_BASE = "https://release.wingman-ai.com/models"
+"""Our Cloudflare R2 mirror for model files, the same `models/` prefix the
+PocketTTS weights use (`providers/pocket_tts_r2.py`). Not touched by the
+release-cleanup job, which only prunes version folders."""
 
 # Available support models — keyed by GGUF filename.
 #
@@ -63,40 +74,16 @@ EMBED_MODELS: dict[str, dict] = {
         "filename": "nomic-embed-text-v1.5.f16.gguf",
         "expected_size_mb": 250,
         "label": "Nomic Embed Text v1.5 (recommended)",
+        # Our mirror comes first: it is the file users download on first
+        # start, and Hugging Face broke the connection near the end of it
+        # three times in a row in a real session. The mirror holds the
+        # unmodified file next to its Apache 2.0 LICENSE and NOTICE
+        # (`scripts/mirror_embed_model_r2.py`).
+        "url": f"{MODELS_R2_BASE}/nomic-ai/nomic-embed-text-v1.5-GGUF/nomic-embed-text-v1.5.f16.gguf",
     },
 }
 
 DEFAULT_EMBED_MODEL = EMBED_MODELS["nomic-embed-text-v1.5.f16.gguf"]
-
-# llama-server binary release — update this to get newer llama.cpp features.
-# NOTE on disabling Qwen3.5 thinking: older builds (b8400) honored the
-# `--reasoning-budget 0` launch flag, but newer builds (verified b9488) ignore
-# it for this model and require `chat_template_kwargs={"enable_thinking": false}`
-# in the request body instead (see llama_cpp_provider.support / llama_cpp_remote).
-# Both mechanisms are now sent, so this is safe to keep current.
-LLAMA_SERVER_VERSION = "b9488"
-
-# Platform + backend → release asset name
-# On Windows, multiple backends are available; macOS/Linux use one universal build.
-LLAMA_SERVER_ASSETS: dict[str, dict[str, str]] = {
-    "Darwin_arm64": {
-        "default": f"llama-{LLAMA_SERVER_VERSION}-bin-macos-arm64.tar.gz",
-    },
-    "Darwin_x86_64": {
-        "default": f"llama-{LLAMA_SERVER_VERSION}-bin-macos-x64.tar.gz",
-    },
-    "Windows_AMD64": {
-        "vulkan": f"llama-{LLAMA_SERVER_VERSION}-bin-win-vulkan-x64.zip",
-        "cuda": f"llama-{LLAMA_SERVER_VERSION}-bin-win-cuda-12.4-x64.zip",
-        "cpu": f"llama-{LLAMA_SERVER_VERSION}-bin-win-cpu-x64.zip",
-    },
-    "Linux_x86_64": {
-        "default": f"llama-{LLAMA_SERVER_VERSION}-bin-ubuntu-x64.tar.gz",
-    },
-}
-
-# CUDA runtime DLLs asset (needed alongside the CUDA llama-server binary on Windows)
-LLAMA_SERVER_CUDA_RUNTIME = f"cudart-llama-bin-win-cuda-12.4-x64.zip"
 
 
 class LocalModelManager:
@@ -152,7 +139,7 @@ class LocalModelManager:
         return self._downloading
 
     def _download_model(self, model_def: dict, on_progress: callable = None) -> bool:
-        """Download a single GGUF model from HuggingFace. Returns True on success."""
+        """Download a single GGUF model, from our mirror or Hugging Face. Returns True on success."""
         repo = model_def["repo"]
         filename = model_def["filename"]
         target_path = path.join(self.models_dir, filename)
@@ -186,15 +173,41 @@ class LocalModelManager:
                 )
                 return True
 
-        url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
+        # Our mirror first, Hugging Face second: the mirror is where users
+        # download from, HF is the source of truth and the fallback while a
+        # new file is not mirrored yet. Both serve the same bytes, so a part
+        # file from one is continued from the other.
+        urls = [u for u in (model_def.get("url"), f"https://huggingface.co/{repo}/resolve/main/{filename}") if u]
         temp_path = target_path + ".part"
 
         printr.print(
-            f"Downloading {filename} from {repo}...",
+            f"Downloading {filename}...",
             color=LogType.INFO,
             server_only=True,
         )
 
+        for url in urls:
+            if self._download_model_from(url, filename, temp_path, target_path, on_progress):
+                return True
+
+        # The part file stays: the next start continues where this one ended.
+        self._download_progress = {}
+        printr.print(
+            f"Failed to download {filename} from every source.",
+            color=LogType.ERROR,
+            server_only=True,
+        )
+        return False
+
+    def _download_model_from(
+        self,
+        url: str,
+        filename: str,
+        temp_path: str,
+        target_path: str,
+        on_progress: callable = None,
+    ) -> bool:
+        """One source, continuing a part file. False means try the next source."""
         # A broken connection keeps what came so far: the next attempt asks
         # for the rest (HTTP Range) instead of starting over. Hugging Face
         # cut a 261 MB download at 228 MB three times in a row in a real
@@ -304,11 +317,9 @@ class LocalModelManager:
                 time.sleep(delay)
                 delay *= 2
 
-        # The part file stays: the next start continues where this one ended.
-        self._download_progress = {}
         printr.print(
-            f"Failed to download {filename}: {last_error}",
-            color=LogType.ERROR,
+            f"Download of {filename} from {url} failed: {last_error}",
+            color=LogType.WARNING,
             server_only=True,
         )
         return False
@@ -465,9 +476,17 @@ class LocalModelManager:
         return self.settings.gpu_backend or "cpu"
 
     def get_llama_server_dir(self, backend: Optional[str] = None) -> str:
-        """Return the directory containing the extracted llama-server binary for a backend."""
+        """Return the directory containing the extracted llama-server binary for a backend.
+
+        On Windows the folder carries "-signed": installs from before the signed
+        mirror sit in the folder without it, and Smart App Control blocks their
+        binaries. A new folder makes each of them download the signed copy once.
+        """
         bk = backend or self._get_active_backend()
-        return path.join(self.models_dir, f"llama-server-{LLAMA_SERVER_VERSION}-{bk}")
+        signed = "-signed" if platform.system() == "Windows" else ""
+        return path.join(
+            self.models_dir, f"llama-server-{LLAMA_SERVER_VERSION}-{bk}{signed}"
+        )
 
     def get_llama_server_path(self, backend: Optional[str] = None) -> str:
         """Return the full path to the llama-server binary, searching recursively."""
@@ -556,7 +575,7 @@ class LocalModelManager:
                 )
                 return False
 
-            url = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_SERVER_VERSION}/{asset_name}"
+            url = download_url(asset_name, platform.system())
             server_dir = self.get_llama_server_dir(bk)
             # Stage into a sibling dir and swap it in only once everything
             # (binary + CUDA runtime DLLs) is extracted — a failure or crash
@@ -581,7 +600,9 @@ class LocalModelManager:
 
                 # CUDA backend on Windows also needs the CUDA runtime DLLs
                 if bk == "cuda" and platform.system() == "Windows":
-                    cudart_url = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_SERVER_VERSION}/{LLAMA_SERVER_CUDA_RUNTIME}"
+                    cudart_url = download_url(
+                        LLAMA_SERVER_CUDA_RUNTIME, platform.system()
+                    )
                     cudart_temp = path.join(
                         self.models_dir, LLAMA_SERVER_CUDA_RUNTIME + ".part"
                     )
@@ -598,6 +619,7 @@ class LocalModelManager:
                 if path.isdir(server_dir):
                     shutil.rmtree(server_dir)
                 os.rename(staging_dir, server_dir)
+                self._remove_unsigned_install(bk)
 
                 # Make binary executable on Unix
                 binary_path = self.get_llama_server_path(bk)
@@ -629,6 +651,20 @@ class LocalModelManager:
                     except OSError:
                         pass
                 return False
+
+    def _remove_unsigned_install(self, backend: str):
+        """Delete the unsigned install of the same version that the signed one replaces.
+
+        Up to 600 MB for CUDA. A binary still running from it (Windows locks it)
+        keeps the folder until the next install; that is harmless.
+        """
+        if platform.system() != "Windows":
+            return
+        old_dir = path.join(
+            self.models_dir, f"llama-server-{LLAMA_SERVER_VERSION}-{backend}"
+        )
+        if path.isdir(old_dir):
+            shutil.rmtree(old_dir, ignore_errors=True)
 
     def _download_and_extract(
         self, url: str, temp_path: str, target_dir: str, label: str

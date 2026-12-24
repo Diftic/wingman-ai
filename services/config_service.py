@@ -5,12 +5,15 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from api.enums import LogSource, LogType, McpAuthType
 from api.interface import (
+    EventSkillWingman,
+    SharedEventSwitch,
     ConfigDirInfo,
     ConfigWithDirInfo,
     ConfigsInfo,
     DuplicateConfigRequest,
     DuplicateWingmanRequest,
     DuplicateWingmanResult,
+    InputBinding,
     McpConfig,
     McpConnectResult,
     McpOAuthStartResult,
@@ -28,7 +31,9 @@ from api.interface import (
     WingmanConfigFileInfo,
     WingmanSkillState,
 )
+from services.binding_owners import announce, take_from_settings, wingman_owner
 from services.config_manager import ConfigManager
+from services.input_bindings import added_bindings, without_bindings
 from services.mcp_oauth import get_oauth_service
 from services.config_migration_service import ConfigMigrationService
 from services.file import get_custom_skills_dir
@@ -37,6 +42,7 @@ from services.printr import Printr
 from services.pub_sub import PubSub
 from services.system_manager import SystemManager
 from services.tower import Tower
+from services.wingman_default_voices import restore_voice_defaults
 
 
 class ConfigService:
@@ -136,6 +142,13 @@ class ConfigService:
         )
         self.router.add_api_route(
             methods=["POST"],
+            path="/config/wingman/restore-voice-defaults",
+            endpoint=self.restore_wingman_voice_defaults,
+            response_model=ConfigWithDirInfo,
+            tags=tags,
+        )
+        self.router.add_api_route(
+            methods=["POST"],
             path="/config/wingman/can-restore-defaults",
             endpoint=self.can_restore_wingman_defaults,
             response_model=bool,
@@ -189,6 +202,20 @@ class ConfigService:
             path="/wingman-skills",
             endpoint=self.get_wingman_skills,
             response_model=list[WingmanSkillState],
+            tags=tags,
+        )
+        self.router.add_api_route(
+            methods=["GET"],
+            path="/wingman-skills/shared-switches",
+            endpoint=self.get_shared_event_switches,
+            response_model=list[SharedEventSwitch],
+            tags=tags,
+        )
+        self.router.add_api_route(
+            methods=["GET"],
+            path="/wingman-skills/event-wingmen",
+            endpoint=self.get_event_skill_wingmen,
+            response_model=list[EventSkillWingman],
             tags=tags,
         )
         self.router.add_api_route(
@@ -326,6 +353,20 @@ class ConfigService:
             raise e
 
         return skills
+
+    # GET /wingman-skills/shared-switches
+    async def get_shared_event_switches(self, config_name: str, skill_name: str) -> list[SharedEventSwitch]:
+        """Reaction switches of a skill that are on for more than one Wingman of the config: each reacts."""
+        from services.skill_overlap import find_shared_switches
+
+        return find_shared_switches(self.config_manager, config_name, skill_name)
+
+    # GET /wingman-skills/event-wingmen
+    async def get_event_skill_wingmen(self, config_name: str, skill_name: str) -> list[EventSkillWingman]:
+        """The active Wingmen of the config and which services' events each speaks about with the skill."""
+        from services.skill_overlap import find_event_wingmen
+
+        return find_event_wingmen(self.config_manager, config_name, skill_name)
 
     # GET /wingman-skills
     async def get_wingman_skills(
@@ -919,6 +960,7 @@ class ConfigService:
                 is_connected = False
                 tools = None
                 error = None
+                not_running = False
 
                 if registry:
                     is_connected = (
@@ -927,7 +969,9 @@ class ConfigService:
                     if is_connected:
                         tools = registry.get_server_tools(mcp_server.name)
                     else:
-                        error = registry.get_server_error(mcp_server.name)
+                        not_running = registry.is_not_running(mcp_server.name)
+                        if not not_running:
+                            error = registry.get_server_error(mcp_server.name)
 
                 # Only OAuth servers carry a status. For everything else it stays
                 # None, so the UI has nothing to render and nothing to explain.
@@ -942,6 +986,7 @@ class ConfigService:
                         is_connected=is_connected,
                         tools=tools,
                         error=error,
+                        not_running=not_running,
                         oauth=oauth,
                     )
                 )
@@ -1259,74 +1304,20 @@ class ConfigService:
                     error=f"MCP server '{mcp_name}' not found in mcp.yaml.",
                 )
 
-            # Build headers with secrets (same logic as init_mcps)
-            headers = {}
-            if server_config.headers:
-                headers.update(server_config.headers)
-
-            # Check for API key in secrets
-            if hasattr(wingman, "secret_keeper"):
-                secret_key = f"mcp_{server_config.name}"
-                api_key = await wingman.secret_keeper.retrieve(
-                    requester=wingman.name,
-                    key=secret_key,
-                    prompt_if_missing=False,
-                )
-                if api_key:
-                    if not any(
-                        k.lower() in ["authorization", "api-key", "x-api-key"]
-                        for k in headers.keys()
-                    ):
-                        headers["Authorization"] = f"Bearer {api_key}"
-
-            # Try to connect
-            import asyncio
-
-            default_timeout = 60.0 if server_config.type.value == "stdio" else 30.0
-            timeout = (
-                float(server_config.timeout)
-                if server_config.timeout
-                else default_timeout
-            )
-
-            try:
-                connection = await asyncio.wait_for(
-                    wingman.mcp_registry.register_server(
-                        config=server_config,
-                        headers=headers if headers else None,
-                    ),
-                    timeout=timeout,
-                )
-
-                if connection:
-                    tools = wingman.mcp_registry.get_server_tools(mcp_name)
-                    tool_count = len(tools) if tools else 0
-                    self.printr.print(
-                        f"🌐 MCP '{server_config.display_name}' connected with {tool_count} tools.",
-                        source_name=wingman_file.name,
-                        server_only=True,
-                    )
-                    return McpConnectResult(
-                        success=True,
-                        server_name=mcp_name,
-                        tools=tools,
-                    )
-                else:
-                    error = wingman.mcp_registry.get_server_error(mcp_name)
-                    return McpConnectResult(
-                        success=False,
-                        server_name=mcp_name,
-                        error=error or "Connection returned no result.",
-                    )
-
-            except asyncio.TimeoutError:
-                error_msg = f"Connection timed out ({int(timeout)}s)."
-                wingman.mcp_registry.set_server_error(mcp_name, error_msg)
+            # Like the switch in the MCP settings: with the secrets, and a server
+            # on this computer that does not run yet is connected once it does.
+            _, message = await wingman.enable_mcp(mcp_name)
+            if mcp_name not in wingman.mcp_registry.get_connected_server_names():
                 return McpConnectResult(
-                    success=False,
-                    server_name=mcp_name,
-                    error=error_msg,
+                    success=False, server_name=mcp_name, error=message
                 )
+            tools = wingman.mcp_registry.get_server_tools(mcp_name)
+            self.printr.print(
+                f"🌐 MCP '{server_config.display_name}' connected with {len(tools)} tools.",
+                source_name=wingman_file.name,
+                server_only=True,
+            )
+            return McpConnectResult(success=True, server_name=mcp_name, tools=tools)
 
         except Exception as e:
             self.printr.toast_error(str(e))
@@ -1349,7 +1340,9 @@ class ConfigService:
 
     # GET /config
     async def get_config(self, config_name: Optional[str] = "") -> ConfigWithDirInfo:
-        if config_name and len(config_name) > 0:
+        # No name (or an unknown one) loads the default config.
+        config_dir = None
+        if config_name:
             config_dir = self.config_manager.get_config_dir(config_name)
 
         loaded_config_dir, config = self.config_manager.parse_config(config_dir)
@@ -1418,6 +1411,10 @@ class ConfigService:
         new_config_dir = self.config_manager.rename_config(
             config_dir=config_dir, new_name=new_name
         )
+        if new_config_dir:
+            await self.config_events.publish(
+                "config_renamed", (config_dir.name, new_config_dir.name)
+            )
         if new_config_dir and config_dir.name == self.current_config_dir.name:
             await self.load_config(new_config_dir)
 
@@ -1428,13 +1425,56 @@ class ConfigService:
     # DELETE config
     async def delete_config(self, config_dir: ConfigDirInfo):
         self.config_manager.delete_config(config_dir=config_dir)
+        await self.config_events.publish("config_deleted", config_dir.name)
         if config_dir.name == self.current_config_dir.name:
             await self.load_config()
 
     # GET config/wingmen
     async def get_wingmen_config_files(self, config_name: str):
         config_dir = self.config_manager.get_config_dir(config_name)
+        # A config the client still shows after it was renamed or deleted.
+        if not config_dir:
+            return []
         return self.config_manager.get_wingmen_configs(config_dir)
+
+    async def take_bindings_from_wingmen(
+        self,
+        taken: list[InputBinding],
+        config_dirs: list[ConfigDirInfo],
+        keep: Optional[str] = None,
+    ) -> list[tuple[dict, InputBinding]]:
+        """Removes the bindings from the push-to-talk of every Wingman in these
+        configs but `keep` (a Wingman's name). Returns who lost which one."""
+        lost = []
+        current = self.current_config_dir.name if self.current_config_dir else None
+        for config_dir in config_dirs:
+            for wingman_file in self.config_manager.get_wingmen_configs(config_dir):
+                if wingman_file.name == keep:
+                    continue
+                try:
+                    wingman_config = self.config_manager.load_wingman_config(
+                        config_dir=config_dir, wingman_file=wingman_file
+                    )
+                except Exception:
+                    continue
+                if not wingman_config:
+                    continue
+                kept, removed = without_bindings(wingman_config.record_bindings, taken)
+                if not removed:
+                    continue
+                wingman_config.record_bindings = kept
+                await self.save_wingman_config(
+                    config_dir=config_dir,
+                    wingman_file=wingman_file,
+                    wingman_config=wingman_config,
+                    silent=True,
+                )
+                owner = wingman_owner(
+                    wingman_file.name,
+                    None if config_dir.name == current else config_dir.name,
+                )
+                lost += [(owner, binding) for binding in removed]
+        return lost
 
     # DELETE config/wingman
     async def delete_wingman_config(
@@ -1522,6 +1562,31 @@ class ConfigService:
 
         return await self.load_config(config_dir)
 
+    # POST /config/wingman/restore-voice-defaults
+    async def restore_wingman_voice_defaults(
+        self, config_dir: ConfigDirInfo, wingman_file: WingmanConfigFileInfo
+    ) -> ConfigWithDirInfo:
+        """Only the voices and sound effects of a Wingman go back to ours: the
+        shipped ones with the default voice of the spoken language, or the
+        defaults' for a Wingman of the user's own. Everything else stays."""
+        template_path, _ = self.config_manager._resolve_wingman_template_yaml(
+            config_dir=config_dir, wingman_name=wingman_file.name
+        )
+        config_path = path.join(
+            self.config_manager.config_dir, config_dir.directory, wingman_file.file
+        )
+        if not path.isfile(config_path):
+            raise HTTPException(status_code=404, detail=f"No config for '{wingman_file.name}'.")
+        if not restore_voice_defaults(
+            self.config_manager,
+            self.config_manager.app_root_path,
+            config_path,
+            template_path,
+            self.config_manager.settings_config.spoken_language.value,
+        ):
+            raise HTTPException(status_code=500, detail=f"Could not save '{wingman_file.name}'.")
+        return await self.load_config(config_dir)
+
     # POST /config/wingman/can-restore-defaults
     async def can_restore_wingman_defaults(
         self, config_dir: ConfigDirInfo, wingman_file: WingmanConfigFileInfo
@@ -1586,6 +1651,7 @@ class ConfigService:
             existing_config = None
 
         merged_config = wingman_config
+        old_bindings = existing_config.record_bindings if existing_config else []
         if existing_config:
             # Merge partial payloads: prefer incoming values, but keep existing values
             # for fields that are omitted from the request.
@@ -1618,6 +1684,28 @@ class ConfigService:
                     existing_config.is_voice_activation_default
                 )
 
+        # A push-to-talk binding just recorded here is this Wingman's now:
+        # nothing else may fire on it.
+        recorded = added_bindings(merged_config.record_bindings, old_bindings)
+        if recorded:
+            settings = self.config_manager.settings_config
+            lost = take_from_settings(settings, recorded)
+            if lost:
+                self.config_manager.save_settings_config()
+            lost += await self.take_bindings_from_wingmen(
+                recorded, [config_dir], keep=wingman_file.name
+            )
+            if lost:
+                is_current_dir = bool(self.current_config_dir) and (
+                    config_dir.name == self.current_config_dir.name
+                )
+                announce(
+                    wingman_owner(
+                        merged_config.name, None if is_current_dir else config_dir.name
+                    ),
+                    lost,
+                )
+
         # Before sign-in there is no Tower, only the parsed config it will be
         # built from (the Star Citizen step of the first-start setup switches
         # skills then), and a Wingman of another config is not loaded at all.
@@ -1639,6 +1727,18 @@ class ConfigService:
 
         # update the wingman
         wingman = self.tower.get_wingman_by_name(wingman_file.name)
+        if wingman and not merged_config.disabled and merged_config.name != wingman_file.name:
+            # A running Wingman keeps the name it was built with: the chat, the
+            # HUD and its memory would show the old one until a restart. Built
+            # again, everything has the new name at once.
+            self.config_manager.save_wingman_config(
+                config_dir=config_dir,
+                wingman_file=wingman_file,
+                wingman_config=merged_config,
+            )
+            await self.load_config(self.current_config_dir)
+            await self.config_events.publish("wingman_config_saved", merged_config)
+            return True
         if merged_config.disabled:
             # A disabled wingman leaves the Tower, so no sentence reaches it.
             # Its config is still saved, the user may edit it while it is off,

@@ -175,11 +175,38 @@ class Tower:
 
             if not fatal_errors:
                 self.wingmen.append(wingman)
+            else:
+                await self._unload_failed(wingman)
 
         return wingman
 
+    async def _unload_failed(self, wingman: Wingman):
+        """End what a Wingman that stays out of the tower has started: nothing unloads it later."""
+        for unload in (wingman.unload, wingman.unload_mcps):
+            try:
+                await unload()
+            except Exception as e:  # pylint: disable=broad-except
+                printr.print(
+                    f"Could not unload {wingman.name} after it failed to load: {e}",
+                    color=LogType.WARNING,
+                    server_only=True,
+                    source_name=self.log_source_name,
+                    source=LogSource.SYSTEM,
+                )
+
     def get_wingman_from_text(self, text: str) -> Wingman | None:
-        """The wingman addressed in the text, else the default one.
+        """The wingman addressed in the text, else the one waiting for a yes or no to its question, else the
+        default one."""
+        return self.get_addressed_wingman(text) or self.get_asking_wingman() or self.get_default_wingman()
+
+    def get_asking_wingman(self) -> Wingman | None:
+        """The one wingman whose spoken question a yes or no would answer right now. None when no wingman or more
+        than one is waiting: then the player has to say whom they mean."""
+        asking = [w for w in self.wingmen if getattr(w, "awaiting_answer", False)]
+        return asking[0] if len(asking) == 1 else None
+
+    def get_addressed_wingman(self, text: str) -> Wingman | None:
+        """The wingman named in the text.
 
         A name is matched by sound, not by spelling: the speech model writes
         "Eva" for Ava and "Computa" for Computer, and an exact word match then
@@ -192,14 +219,13 @@ class Tower:
             found = find_name(words, wingman.config.name)
             if found is not None and found[2] < best[0]:
                 best = (found[2], wingman)
-        if best[1] is not None:
-            return best[1]
+        return best[1]
 
-        # Check if there is a default wingman defined in the config
+    def get_default_wingman(self) -> Wingman | None:
+        """The wingman with the star: it answers what names nobody."""
         for wingman in self.wingmen:
             if wingman.config.is_voice_activation_default:
                 return wingman
-
         return None
 
     def get_wingman_by_name(self, wingman_name: str):
@@ -254,18 +280,6 @@ class Tower:
             # Fatal errors kept it out: it stays switched off, so the next
             # Enable tries again instead of finding it in neither list.
             self._keep_disabled(wingman_config)
-            if wingman:
-                try:
-                    await wingman.unload()
-                    await wingman.unload_mcps()
-                except Exception as e:  # pylint: disable=broad-except
-                    printr.print(
-                        f"Could not unload {wingman_name} after a failed enable: {e}",
-                        color=LogType.WARNING,
-                        server_only=True,
-                        source_name=self.log_source_name,
-                        source=LogSource.SYSTEM,
-                    )
             return False
 
         wingman_config.disabled = False

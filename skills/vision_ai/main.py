@@ -1,11 +1,8 @@
 import asyncio
-import base64
-import io
 from typing import TYPE_CHECKING
-from mss import mss
-from PIL import Image
 from api.enums import LogSource, LogType
 from api.interface import SettingsConfig, SkillConfig, WingmanInitializationError
+from services.image_generation import vision_base64
 from skills.skill_base import Skill, tool
 
 if TYPE_CHECKING:
@@ -40,6 +37,11 @@ class VisionAI(Skill):
         errors: list[WingmanInitializationError] = []
         return self.retrieve_custom_property_value("show_screenshots", errors) or False
 
+    def _get_use_dxcam(self) -> bool:
+        """Only on Windows: elsewhere Core drops the property."""
+        prop = next((p for p in self.config.custom_properties or [] if p.id == "use_dxcam"), None)
+        return bool(prop and prop.value)
+
     @tool(
         name="analyse_what_you_or_user_sees",
         description="""Captures and analyzes the user's screen to answer questions about visual content.
@@ -61,13 +63,27 @@ class VisionAI(Skill):
         """
         return await self.analyse_screen(question)
 
-    async def analyse_screen(self, prompt: str, desired_image_width: int = 1000):
+    async def analyse_screen(self, prompt: str):
         function_response = ""
 
-        # Take a screenshot (blocking work runs in a thread)
-        png_base64 = await asyncio.to_thread(
-            self._capture_screen_base64, self._get_display(), desired_image_width
-        )
+        # A screenshot to a model without vision ends in a refusal of the
+        # provider and an empty answer. Say why instead, before the capture.
+        if not await self.wingman.ai.sees_images():
+            return (
+                "The main AI model of this Wingman cannot see images. Tell the user "
+                "to pick a model with vision in the Wingman's settings to use this."
+            )
+
+        # The screen through Core: under Wayland the desktop takes the shot
+        try:
+            display = int(self._get_display())
+        except (TypeError, ValueError):
+            display = 1
+        try:
+            image = await self.wingman.screen.capture(max(1, display), dxcam=self._get_use_dxcam())
+        except RuntimeError as e:
+            return f"Could not see the screen: {e}"
+        jpeg_base64 = await asyncio.to_thread(vision_base64, image)
 
         if self._get_show_screenshots():
             await self.printr.print_async(
@@ -76,67 +92,14 @@ class VisionAI(Skill):
                 source=LogSource.WINGMAN,
                 source_name=self.wingman.name,
                 skill_name=self.name,
-                additional_data={"image_base64": png_base64},
+                additional_data={"image_base64": jpeg_base64},
             )
 
         response_text = await self.wingman.ai.generate(
             prompt,
             system="You are a helpful ai assistant.",
-            image=f"data:image/png;base64,{png_base64}",
+            image=f"data:image/jpeg;base64,{jpeg_base64}",
         )
         function_response = response_text or ""
 
         return function_response
-
-    def _capture_screen_base64(self, display: int, desired_image_width: int) -> str:
-        with mss() as sct:
-            try:
-                display = int(display)
-            except (TypeError, ValueError):
-                display = 1
-            if not 1 <= display < len(sct.monitors):
-                display = 1
-            screenshot = sct.grab(sct.monitors[display])
-
-            # Create a PIL image from array
-            image = Image.frombytes(
-                "RGB", screenshot.size, screenshot.bgra, "raw", "BGRX"
-            )
-
-        aspect_ratio = image.height / image.width
-        new_height = int(desired_image_width * aspect_ratio)
-        resized_image = image.resize((desired_image_width, new_height))
-        return self.pil_image_to_base64(resized_image)
-
-    def pil_image_to_base64(self, pil_image):
-        """
-        Convert a PIL image to a base64 encoded string.
-
-        :param pil_image: PIL Image object
-        :return: Base64 encoded string of the image
-        """
-        # Create a bytes buffer to hold the image data
-        buffer = io.BytesIO()
-        # Save the PIL image to the bytes buffer in PNG format
-        pil_image.save(buffer, format="PNG")
-        # Get the byte data from the buffer
-
-        # Encode the byte data to Base64
-        base64_encoded_data = base64.b64encode(buffer.getvalue())
-        # Convert the base64 bytes to a string
-        base64_string = base64_encoded_data.decode("utf-8")
-
-        return base64_string
-
-    def convert_png_to_base64(self, png_data):
-        """
-        Convert raw PNG data to a base64 encoded string.
-
-        :param png_data: A bytes object containing the raw PNG data
-        :return: A base64 encoded string.
-        """
-        # Encode the PNG data to base64
-        base64_encoded_data = base64.b64encode(png_data)
-        # Convert the base64 bytes to a string
-        base64_string = base64_encoded_data.decode("utf-8")
-        return base64_string

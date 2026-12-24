@@ -12,8 +12,9 @@ import time
 from typing import Optional, Any
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, Response
 import uvicorn
 from uvicorn import Server, Config
 
@@ -29,6 +30,9 @@ from hud_server.types import WindowType
 from hud_server.models import (
     CreateGroupRequest,
     UpdateGroupRequest,
+    DefaultsRequest,
+    PreviewRequest,
+    PreviewResponse,
     MessageRequest,
     AppendMessageRequest,
     LoaderRequest,
@@ -39,26 +43,15 @@ from hud_server.models import (
     ChatMessageRequest,
     ChatMessageUpdateRequest,
     CreateChatWindowRequest,
-    StateRestoreRequest,
     HealthResponse,
-    GroupStateResponse,
     OperationResponse,
     ChatMessageResponse,
 )
 
-# Try to import overlay support (bundled with hud_server)
-OVERLAY_AVAILABLE = False
-HeadsUpOverlay = None
-PIL_AVAILABLE = False
-
-try:
-    from hud_server.overlay.overlay import HeadsUpOverlay as _HeadsUpOverlay, PIL_AVAILABLE as _PIL_AVAILABLE
-    OVERLAY_AVAILABLE = _PIL_AVAILABLE and _HeadsUpOverlay is not None
-    HeadsUpOverlay = _HeadsUpOverlay
-    PIL_AVAILABLE = _PIL_AVAILABLE
-except ImportError:
-    _HeadsUpOverlay = None
-    _PIL_AVAILABLE = False
+# The overlay renders on every OS; the platform backend puts it on screen
+from hud_server.overlay.overlay import HeadsUpOverlay, PIL_AVAILABLE
+from hud_server.platform import create_backend
+from hud_server.obs import ObsBroadcaster, obs_html, same_origin
 
 printr = Printr()
 
@@ -86,7 +79,10 @@ class HudServer:
     STARTUP_TIMEOUT_SECONDS = hud_const.SERVER_STARTUP_TIMEOUT
     STARTUP_CHECK_INTERVAL = hud_const.SERVER_STARTUP_CHECK_INTERVAL
 
-    def __init__(self):
+    def __init__(self, backend=None):
+        # The OS's windows; None picks the backend for this OS. The headless
+        # demos pass one that draws nothing on screen
+        self._backend = backend
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._server: Optional[Server] = None
@@ -101,11 +97,18 @@ class HudServer:
         # HUD state manager
         self.manager = HudManager()
 
+        # The HUD for OBS Browser Sources
+        self.obs_broadcaster = ObsBroadcaster(framerate=self._framerate)
+
         # Overlay support (optional)
         self._overlay = None
         self._overlay_thread: Optional[threading.Thread] = None
         self._command_queue: Optional[queue.Queue] = None
         self._error_queue: Optional[queue.Queue] = None
+        self._error_thread: Optional[threading.Thread] = None
+
+        # Called with overlay events (e.g. preview_changed), from the overlay thread
+        self._event_listeners: list = []
 
         # Create FastAPI app
         self.app = self._create_app()
@@ -229,6 +232,42 @@ class HudServer:
             )
             return {"status": "ok", "message": "Settings updated"}
 
+        # ─────────────────────────────── Defaults ─────────────────────────────── #
+
+        @app.get(hud_const.PATH_DEFAULTS, response_model=DefaultsRequest, tags=["defaults"])
+        async def get_defaults():
+            """The values groups use for props their own calls leave out."""
+            return DefaultsRequest(**self.manager.get_defaults())
+
+        @app.put(hud_const.PATH_DEFAULTS, response_model=OperationResponse, tags=["defaults"])
+        async def set_defaults(request: DefaultsRequest):
+            """Replace the defaults. Existing windows pick them up immediately."""
+            self.manager.set_defaults(request.props, request.groups)
+            return OperationResponse(status="ok", message="Defaults updated")
+
+        # ─────────────────────────────── Preview ─────────────────────────────── #
+
+        @app.get(hud_const.PATH_PREVIEW, response_model=PreviewResponse, tags=["preview"])
+        async def get_preview():
+            """The current preview of the shared containers, if one is shown."""
+            preview = self.manager.get_preview()
+            if preview is None:
+                return PreviewResponse(active=False)
+            return PreviewResponse(active=True, **preview)
+
+        @app.post(hud_const.PATH_PREVIEW, response_model=OperationResponse, tags=["preview"])
+        @app.put(hud_const.PATH_PREVIEW, response_model=OperationResponse, tags=["preview"])
+        async def set_preview(request: PreviewRequest):
+            """Show or update the preview of the chat and info containers."""
+            self.manager.set_preview(request.containers, request.interactive)
+            return OperationResponse(status="ok")
+
+        @app.delete(hud_const.PATH_PREVIEW, response_model=OperationResponse, tags=["preview"])
+        async def clear_preview():
+            """End the preview; the real containers come back."""
+            self.manager.clear_preview()
+            return OperationResponse(status="ok")
+
         # ─────────────────────────────── Groups ─────────────────────────────── #
 
         @app.post("/groups", response_model=OperationResponse, tags=["groups"])
@@ -275,22 +314,6 @@ class HudServer:
         async def list_groups():
             """Get list of all group names."""
             return {"groups": self.manager.get_groups()}
-
-        # ─────────────────────────────── State ─────────────────────────────── #
-
-        @app.get("/state/{group_name}", response_model=GroupStateResponse, tags=["state"])
-        async def get_state(group_name: str):
-            """Get the current state of a group for persistence."""
-            state = self.manager.get_group_state(group_name)
-            if state is None:
-                raise HTTPException(status_code=404, detail=f"Group '{group_name}' not found")
-            return GroupStateResponse(group_name=group_name, state=state)
-
-        @app.post("/state/restore", response_model=OperationResponse, tags=["state"])
-        async def restore_state(request: StateRestoreRequest):
-            """Restore a group's state from a previous snapshot."""
-            self.manager.restore_group_state(request.group_name, request.state)
-            return OperationResponse(status="ok", message=f"State restored for '{request.group_name}'")
 
         # ─────────────────────────────── Messages ─────────────────────────────── #
 
@@ -347,7 +370,8 @@ class HudServer:
                 title=request.title,
                 description=request.description,
                 color=request.color,
-                duration=request.duration
+                duration=request.duration,
+                added_by=request.added_by,
             )
             return OperationResponse(status="ok")
 
@@ -400,7 +424,8 @@ class HudServer:
                 maximum=request.maximum,
                 description=request.description,
                 color=request.color,
-                auto_close=request.auto_close
+                auto_close=request.auto_close,
+                added_by=request.added_by,
             )
             return OperationResponse(status="ok")
 
@@ -415,7 +440,8 @@ class HudServer:
                 description=request.description,
                 color=request.color,
                 auto_close=request.auto_close,
-                initial_progress=request.initial_progress
+                initial_progress=request.initial_progress,
+                added_by=request.added_by,
             )
             return OperationResponse(status="ok")
 
@@ -444,7 +470,6 @@ class HudServer:
                 "max_messages": request.max_messages,
                 "sender_colors": request.sender_colors or {},
                 "fade_old_messages": request.fade_old_messages,
-                "is_chat_window": True,
             }
             # Remove None values
             props = {k: v for k, v in props.items() if v is not None}
@@ -473,7 +498,10 @@ class HudServer:
                 element=request.element.value,
                 sender=request.sender,
                 text=request.text,
-                color=request.color
+                color=request.color,
+                icon=request.icon,
+                own=request.own,
+                tools=request.tools,
             )
             if message_id is None:
                 raise HTTPException(status_code=404, detail=f"Chat window '{request.group_name}' not found")
@@ -491,7 +519,7 @@ class HudServer:
                 raise HTTPException(status_code=404, detail=f"Message '{request.message_id}' not found in window '{request.group_name}'")
             return OperationResponse(status="ok")
 
-        @app.delete("/chat/messages/{group_name}/{element}", response_model=OperationResponse, tags=["chat"])
+        @app.delete(hud_const.PATH_CHAT_MESSAGES + "/{group_name}/{element}", response_model=OperationResponse, tags=["chat"])
         async def clear_chat_messages(group_name: str, element: str):
             """Clear all messages from a chat window."""
             try:
@@ -582,14 +610,83 @@ class HudServer:
                 raise HTTPException(status_code=404, detail=f"Group '{group_name}' not found")
             return OperationResponse(status="ok")
 
+        # ─────────────────────────────── OBS Browser Source ─────────────────────────────── #
+
+        @app.get(hud_const.PATH_OBS, response_class=HTMLResponse, tags=["obs"])
+        async def obs_overlay_page():
+            """The page to add as an OBS Browser Source: the HUD on a transparent background."""
+            return HTMLResponse(content=obs_html("all"))
+
+        @app.get(hud_const.PATH_OBS_CHAT, response_class=HTMLResponse, tags=["obs"])
+        async def obs_chat_page():
+            """The chat panel to add as a Browser Source."""
+            return HTMLResponse(content=obs_html("chat"))
+
+        @app.get(hud_const.PATH_OBS_INFO, response_class=HTMLResponse, tags=["obs"])
+        async def obs_info_page():
+            """The info panel to add as a Browser Source."""
+            return HTMLResponse(content=obs_html("info"))
+
+        @app.websocket(hud_const.PATH_OBS_WS)
+        async def obs_websocket(ws: WebSocket, channel: str = "all"):
+            """The HUD windows for the /obs page, as they change."""
+            if not same_origin(ws.headers):
+                await ws.close(code=1008)
+                return
+            await ws.accept()
+            try:
+                await self.obs_broadcaster.connect(ws, channel=channel)
+                # The page sends nothing; this waits for it to go
+                while (await ws.receive())["type"] != "websocket.disconnect":
+                    pass
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+            finally:
+                self.obs_broadcaster.disconnect(ws)
+
+        @app.get(hud_const.PATH_OBS_FRAME, tags=["obs"])
+        def obs_frame_snapshot(request: Request):
+            """The HUD as one screen-sized transparent PNG (sync: encoding runs in the thread pool)."""
+            if not same_origin(request.headers):
+                raise HTTPException(status_code=403, detail="Not from this server's own pages")
+            return Response(content=self.obs_broadcaster.snapshot("all"), media_type="image/png")
+
+        @app.get(hud_const.PATH_OBS_CHAT_FRAME, tags=["obs"])
+        def obs_chat_snapshot(request: Request):
+            """The chat panel as one transparent PNG."""
+            if not same_origin(request.headers):
+                raise HTTPException(status_code=403, detail="Not from this server's own pages")
+            return Response(content=self.obs_broadcaster.snapshot("chat"), media_type="image/png")
+
+        @app.get(hud_const.PATH_OBS_INFO_FRAME, tags=["obs"])
+        def obs_info_snapshot(request: Request):
+            """The info panel as one transparent PNG."""
+            if not same_origin(request.headers):
+                raise HTTPException(status_code=403, detail="Not from this server's own pages")
+            return Response(content=self.obs_broadcaster.snapshot("info"), media_type="image/png")
+
+        @app.get(hud_const.PATH_OBS_STATUS, tags=["obs"])
+        async def obs_status():
+            """Connected Browser Sources, the HUD screen's size and the windows shown."""
+            return self.obs_broadcaster.get_status()
+
 
     # ─────────────────────────────── Overlay Support ─────────────────────────────── #
 
     def _start_overlay(self):
         """Start the overlay renderer in a background thread (if available)."""
-        if not OVERLAY_AVAILABLE or HeadsUpOverlay is None:
+        if not PIL_AVAILABLE:
             printr.print(
                 hud_const.LOG_OVERLAY_NOT_AVAILABLE,
+                color=LogType.WARNING,
+                server_only=True
+            )
+            return
+
+        backend = self._backend or create_backend()
+        if not backend.supported:
+            printr.print(
+                hud_const.LOG_OVERLAY_UNSUPPORTED.format(backend.unsupported_reason),
                 color=LogType.WARNING,
                 server_only=True
             )
@@ -614,6 +711,9 @@ class HudServer:
                 layout_margin=self._layout_margin,
                 layout_spacing=self._layout_spacing,
                 screen=self._screen,
+                event_callback=self._on_overlay_event,
+                backend=backend,
+                obs_broadcaster=self.obs_broadcaster,
             )
 
             # Register callback to send commands to overlay
@@ -625,6 +725,14 @@ class HudServer:
                 name=hud_const.THREAD_NAME_OVERLAY
             )
             self._overlay_thread.start()
+
+            self._error_thread = threading.Thread(
+                target=self._drain_overlay_errors,
+                args=(self._error_queue,),
+                daemon=True,
+                name="HUDOverlayErrorThread",
+            )
+            self._error_thread.start()
 
             printr.print(
                 hud_const.LOG_OVERLAY_STARTED,
@@ -666,8 +774,13 @@ class HudServer:
                     )
                 self._overlay_thread = None
 
+            self.obs_broadcaster.clear()
             self._overlay = None
             self._command_queue = None
+            if self._error_queue:
+                self._error_queue.put(None)  # stops the drain thread
+            self._error_queue = None
+            self._error_thread = None
             self.manager.unregister_command_callback(self._send_to_overlay)
 
             printr.print(
@@ -682,6 +795,59 @@ class HudServer:
                 color=LogType.ERROR,
                 server_only=True
             )
+
+    def add_event_listener(self, listener) -> None:
+        """Call `listener(event)` for overlay events such as `preview_changed`,
+        and `overlay_error` (`context`, `error`) when the overlay hits one.
+
+        Runs on an overlay thread: hand the work to your own loop quickly.
+        """
+        if listener not in self._event_listeners:
+            self._event_listeners.append(listener)
+
+    def remove_event_listener(self, listener) -> None:
+        if listener in self._event_listeners:
+            self._event_listeners.remove(listener)
+
+    def _on_overlay_event(self, event: dict[str, Any]) -> None:
+        if event.get("type") == "preview_changed":
+            self.manager.preview_moved(
+                event["container"], event["x1"], event["y1"], event["x2"], event["y2"]
+            )
+        self._notify(event)
+
+    def _notify(self, event: dict[str, Any]) -> None:
+        for listener in list(self._event_listeners):
+            try:
+                listener(event)
+            except Exception as e:
+                printr.print(
+                    f"[HUD Server] Event listener failed: {type(e).__name__}: {e}",
+                    color=LogType.ERROR,
+                    server_only=True,
+                )
+
+    def _drain_overlay_errors(self, error_queue: queue.Queue):
+        """Log what the overlay thread reports. Heartbeats are dropped, and an
+        error repeating every frame is logged once per 10 seconds."""
+        last_logged: dict[tuple, float] = {}
+        while True:
+            report = error_queue.get()
+            if report is None:
+                return
+            if not isinstance(report, dict) or report.get("type") != "error":
+                continue
+            key = (report.get("context"), report.get("error"))
+            now = time.time()
+            if now - last_logged.get(key, 0) < 10:
+                continue
+            last_logged[key] = now
+            printr.print(
+                f"[HUD Overlay] {report.get('context', '?')}: {report.get('error', '')}",
+                color=LogType.ERROR,
+                server_only=True,
+            )
+            self._notify({"type": "overlay_error", "context": report.get("context"), "error": report.get("error")})
 
     def _send_to_overlay(self, command: dict[str, Any]):
         """Send a command to the overlay renderer."""
@@ -725,6 +891,7 @@ class HudServer:
         self._host = host
         self._port = port
         self._framerate = max(1, framerate)
+        self.obs_broadcaster.set_framerate(self._framerate)
         self._layout_margin = layout_margin
         self._layout_spacing = layout_spacing
         self._screen = max(1, screen)
@@ -736,11 +903,12 @@ class HudServer:
         )
         self._thread.start()
 
-        # Wait for server to start
+        # Wait until uvicorn finished its startup: the lifespan has started the
+        # overlay and hooked it to the manager, so nothing sent after this is lost
         max_checks = int(self.STARTUP_TIMEOUT_SECONDS / self.STARTUP_CHECK_INTERVAL)
         for _ in range(max_checks):
             time.sleep(self.STARTUP_CHECK_INTERVAL)
-            if self._running:
+            if self._running and self._server is not None and self._server.started:
                 printr.print(
                     hud_const.LOG_SERVER_STARTED.format(self._host, self._port),
                     color=LogType.INFO,
@@ -770,6 +938,7 @@ class HudServer:
 
         if framerate is not None:
             self._framerate = max(1, min(240, framerate))
+            self.obs_broadcaster.set_framerate(self._framerate)
             settings_msg["framerate"] = self._framerate
         if layout_margin is not None:
             self._layout_margin = layout_margin
@@ -790,6 +959,7 @@ class HudServer:
         try:
             self._loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self._loop)
+            self.obs_broadcaster.set_loop(self._loop)
 
             config = Config(
                 app=self.app,
@@ -819,6 +989,8 @@ class HudServer:
 
     async def stop(self):
         """Stop the HUD server."""
+        # Also when the server thread died on its own: the encoder still runs
+        self.obs_broadcaster.stop()
         if not self._running:
             return
 
@@ -854,23 +1026,3 @@ class HudServer:
     def base_url(self) -> str:
         """Get the base URL for the server."""
         return f"http://{self._host}:{self._port}"
-
-
-# Standalone execution support
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description="HUD Server")
-    parser.add_argument("--host", default="127.0.0.1", help="Host to bind to")
-    parser.add_argument("--port", type=int, default=7862, help="Port to bind to")
-    args = parser.parse_args()
-
-    print(f"Starting HUD Server on http://{args.host}:{args.port}")
-    print("API docs available at /docs")
-
-    uvicorn.run(
-        "hud_server.server:HudServer().app",
-        host=args.host,
-        port=args.port,
-        reload=False
-    )

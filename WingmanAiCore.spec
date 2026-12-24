@@ -54,6 +54,8 @@ datas = [
     ('templates/azure', 'templates/azure'),
     # Inworld voice of each shipped Wingman per spoken language.
     ('templates/inworld', 'templates/inworld'),
+    # Edge voice of each shipped Wingman per spoken language.
+    ('templates/edge', 'templates/edge'),
     ('audio_samples', 'audio_samples'),
     # Silero VAD, runs on the onnxruntime that Parakeet already needs.
     ('audio_models', 'audio_models'),
@@ -168,6 +170,16 @@ hiddenimports = [
     'pydantic_settings',
     'typing_inspection',
 
+    # gRPC + protobuf for Star Citizen telemetry (services/sc_telemetry). Core imports them itself, but
+    # gRPC's Cython core and the protobuf modules the descriptor set needs are named here so a release
+    # build never misses them. The message classes are built at runtime from schema.desc (in services/).
+    'grpc',
+    'grpc._cython.cygrpc',
+    'google.protobuf.descriptor_pb2',
+    'google.protobuf.descriptor_pool',
+    'google.protobuf.json_format',
+    'google.protobuf.message_factory',
+
     # Google GenAI
     'google.genai',
     'google.genai.types',
@@ -182,7 +194,11 @@ hiddenimports = [
     # Skills dependencies
     # api_request / audio_device_changer
     'aiohttp',
-    # vision_ai / auto_screenshot
+    # vision_ai / auto_screenshot (jeepney: the Wayland screenshot portal)
+    'jeepney',
+    'jeepney.io.blocking',
+    'jeepney.bus_messages',
+    'jeepney.wrappers',
     'PIL',
     'PIL.Image',
     'mss',
@@ -195,8 +211,10 @@ hiddenimports = [
     'pdfminer.six',
     'pdfminer.high_level',
     'cryptography',
-    # control_windows
+    # control_windows (clipboard: Windows; ApplicationServices, AppKit: macOS)
     'clipboard',
+    'ApplicationServices',
+    'AppKit',
     # msfs2020_control
     'SimConnect',
     'SimConnect.SimConnect',
@@ -278,6 +296,16 @@ datas += onnx_asr_datas
 binaries += onnx_asr_binaries
 hiddenimports += onnx_asr_hidden
 
+# dxcam (Vision AI's "Use DXCam capture", Windows only). Core imports it only
+# when the user switches it on, and dxcam loads its Cython kernel and its
+# backends through importlib, so name all of it. Missing, the capture falls
+# back to mss (services/screen_capture_dxcam.py).
+if sys.platform == 'win32':
+    dxcam_datas, dxcam_binaries, dxcam_hidden = collect_all('dxcam')
+    datas += dxcam_datas
+    binaries += dxcam_binaries
+    hiddenimports += dxcam_hidden + ['services.screen_capture_dxcam']
+
 # Config migration modules (services/migrations/migration_*.py) are discovered
 # from the filesystem and imported via importlib at runtime, so static analysis
 # never traces them — or anything only they import. 3.1.5 shipped without the
@@ -296,6 +324,16 @@ if len(migration_hidden) < 14:
         "expected at least 14) — refusing to ship a bundle that cannot migrate user configs."
     )
 hiddenimports += migration_hidden
+
+# The HUD imports the backend for its OS by module name (hud_server/platform),
+# so the analysis never sees those modules either. Without them a packaged
+# build reports the HUD as unsupported and never starts it.
+hud_platform_hidden = sorted(
+    f"hud_server.platform.{name[:-3]}"
+    for name in os.listdir(os.path.join('hud_server', 'platform'))
+    if name.endswith('.py') and name != '__init__.py'
+)
+hiddenimports += hud_platform_hidden
 
 # ============================================================================
 # ANALYSIS
@@ -366,8 +404,34 @@ exe = EXE(
     icon='assets/wingman-ai.ico',
 )
 
+# Windows: the program that presses keys in a game running as administrator
+# (services/elevated_input.py). uac_uiaccess is the right it exists for; Windows
+# honours it only for a signed exe under Program Files. It gets an analysis of
+# its own so that none of Core's modules end up in it, and no console, so that
+# no window opens over the game. Its few binaries are already among Core's.
+helper = []
+if sys.platform == 'win32':
+    # printr is what Core's side of the module logs with; the helper never does.
+    helper_a = Analysis(['input_helper.py'], pathex=[SITE_PACKAGES], excludes=['services.printr'])
+    helper = [
+        EXE(
+            PYZ(helper_a.pure),
+            helper_a.scripts,
+            [],
+            exclude_binaries=True,
+            name='WingmanAiInput',
+            upx=True,
+            console=False,
+            uac_uiaccess=True,
+            icon='assets/wingman-ai.ico',
+        ),
+        helper_a.binaries,
+        helper_a.datas,
+    ]
+
 coll = COLLECT(
     exe,
+    *helper,
     a.binaries,
     a.datas,
     strip=False,

@@ -3,10 +3,11 @@
 import json
 import time
 import traceback
-from typing import TYPE_CHECKING, Any, Callable, Awaitable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from api.enums import LogType
 from services.benchmark import Benchmark
+from services.persistent_memory import MEMORY_TOOL_NAMES
 from services.printr import Printr
 from services.tool_response_limiter import ToolResponseLimiter
 from services.context_budget import DEFAULT_WINDOW, ContextBudget
@@ -40,6 +41,8 @@ class ToolExecutor:
         self._settings = settings
         self._wingman_name = wingman_name
         self._tool_response_limiter = ToolResponseLimiter()
+        self.hud_tool_runner: Optional[Callable[[str, dict], Awaitable[str]]] = None
+        """Set by the Wingman: runs the info panel tools (services/hud_tools.py)."""
         self._budget_fn = budget_fn
         """The wingman's ContextBudget, asked per call: the model's window can
         change (config update, a learned overflow)."""
@@ -70,13 +73,18 @@ class ToolExecutor:
         if tool_calls and len(tool_calls) > 0:
             for tool_call in tool_calls:
                 function_name = tool_call.function.name
-                function_args = (
-                    tool_call.function.arguments
-                    # Mistral returns a dict
-                    if isinstance(tool_call.function.arguments, dict)
-                    # OpenAI returns a string
-                    else json.loads(tool_call.function.arguments)
-                )
+                try:
+                    function_args = (
+                        tool_call.function.arguments
+                        # Mistral returns a dict
+                        if isinstance(tool_call.function.arguments, dict)
+                        # OpenAI returns a string
+                        else json.loads(tool_call.function.arguments)
+                    )
+                except (TypeError, ValueError):
+                    # Arguments cut off mid-string. Nothing to fix here; running
+                    # the call reports the broken arguments back to the model.
+                    continue
 
                 # try to resolve function name to a command name
                 if (len(function_args) == 0 and get_command_fn(function_name)) or (
@@ -280,9 +288,17 @@ class ToolExecutor:
             )
             return function_response, None, None, f"🔤 {function_name}"
 
+        # ── 0b. HUD info panel tools ────────────────────────────────
+        if self.hud_tool_runner is not None:
+            from services.hud_tools import HUD_TOOL_NAMES
+
+            if function_name in HUD_TOOL_NAMES:
+                function_response = await self.hud_tool_runner(function_name, function_args)
+                return function_response, None, None, f"🖥️ {function_name}"
+
         # ── 1. Persistent memory tools ──────────────────────────────
         if (
-            function_name in ("memory_remember", "memory_recall", "memory_forget")
+            function_name in MEMORY_TOOL_NAMES
             and persistent_memory_service
         ):
             if function_name == "memory_remember":
@@ -327,6 +343,51 @@ class ToolExecutor:
                             color=LogType.MEMORY,
                             source_name=self._wingman_name,
                         )
+
+            elif function_name == "memory_track":
+                text = (function_args.get("text") or "").strip()
+                stored_id = (
+                    await persistent_memory_service.add_memory(entry_type="open", content=text)
+                    if text
+                    else None
+                )
+                if not text:
+                    function_response = "Nothing to keep track of -- no text provided."
+                elif stored_id is None:
+                    function_response = (
+                        "Memory is not available right now, nothing was stored. "
+                        "Tell the user you cannot keep this for later."
+                    )
+                else:
+                    function_response = f'Open until it is done: "{text}"'
+                    await printr.print_async(
+                        f"Memory open: {text}",
+                        color=LogType.MEMORY,
+                        source_name=self._wingman_name,
+                    )
+
+            elif function_name == "memory_close":
+                entry = (function_args.get("entry") or "").strip()
+                outcome = (function_args.get("outcome") or "").strip()
+                closed = (
+                    await persistent_memory_service.close_open(entry, outcome)
+                    if entry
+                    else None
+                )
+                if not entry:
+                    function_response = "No entry provided to close."
+                elif closed is None:
+                    function_response = (
+                        "No open entry matches that. Nothing was closed; if this was "
+                        "never tracked, there is nothing to do."
+                    )
+                else:
+                    function_response = f'Closed: "{closed.content}"'
+                    await printr.print_async(
+                        f"Memory done: {closed.content}",
+                        color=LogType.MEMORY,
+                        source_name=self._wingman_name,
+                    )
 
             elif function_name == "memory_recall":
                 query = function_args.get("query", "")
@@ -506,7 +567,8 @@ class ToolExecutor:
 
         # ── 7. Skill tool execution ─────────────────────────────────
         if function_name in tool_skills:
-            skill = tool_skills[function_name]
+            # Two skills can share a tool name: the call goes where the model's definition came from
+            skill = skill_registry.active_skill_for_tool(function_name) or tool_skills[function_name]
             display_name = skill_registry.get_skill_display_name(skill.name)
             tool_label = f"⚡ {display_name}: {function_name}"
 

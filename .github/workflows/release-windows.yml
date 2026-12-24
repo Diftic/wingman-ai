@@ -8,6 +8,10 @@ on:
       runner:
         type: string
         default: 'github'
+      channel:
+        description: "Update channel the build ships on: internal, unstable or production. Decides which features Core offers (services/features.py) and where it is staged."
+        type: string
+        default: 'unstable'
     outputs:
       version:
         description: "Extracted version from system_manager.py"
@@ -38,6 +42,11 @@ jobs:
         with:
           python-version: '3.11.7'
 
+      # Core on Windows downloads llama-server signed from R2. Without the
+      # copies the build would ship a Core whose local AI cannot start.
+      - name: Check signed llama-server on R2
+        run: python scripts/mirror_llama_server.py check
+
       - name: Create and activate venv
         run: |
           python -m venv venv
@@ -50,9 +59,12 @@ jobs:
           pip install -r requirements.txt
           # PowerShell only fails the step on the last command's exit code.
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # elevenlabslib pulls in the CPU onnxruntime, which shares its package
-          # directory with onnxruntime-gpu. See the script for why that breaks CUDA.
-          python scripts/ensure_onnxruntime_gpu.py
+          # Fails when onnxruntime-gpu and the bundled CUDA runtime don't match,
+          # which would put Parakeet on the CPU without a word in the log.
+          python scripts/check_onnxruntime_gpu.py
+
+      - name: Set build channel
+        run: python scripts/set_build_channel.py ${{ inputs.channel }}
 
       - name: Build with PyInstaller
         run: |
@@ -68,7 +80,16 @@ jobs:
 
   sign-windows-executable:
     needs: build-windows
-    runs-on: windows-2022  # signing requires GitHub-hosted runner (certificate path)
+    # The Artifact Signing action supports the GitHub-hosted windows-2022 and
+    # windows-2025 images.
+    runs-on: windows-2022
+    # The Azure login is tied to this environment (federated credential of the
+    # app registration). It holds the signing secrets and variables.
+    environment: signing
+    permissions:
+      id-token: write  # Azure login without a stored secret (OIDC)
+      contents: read
+      actions: write  # delete the unsigned artifact
     outputs:
       version: ${{ needs.build-windows.outputs.version }}
       artifact_name: ${{ steps.artifact.outputs.artifact_name }}
@@ -79,16 +100,40 @@ jobs:
           name: core-windows-unsigned
           path: WingmanAiCore
 
+      # Smart App Control blocks every unsigned .exe, .dll and .pyd that
+      # Microsoft's cloud does not know, the third-party ones in _internal too
+      # ("An Application Control policy has blocked this file"). So we sign all
+      # binaries that have no signature. Files their vendor signed (Python, the
+      # VC runtime, Windows' api-ms-win-*) keep that signature.
+      # WingmanAiInput.exe needs its signature for UIAccess as well.
+      - name: Find unsigned binaries
+        id: unsigned
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -LiteralPath WingmanAiCore -Recurse -File -Include *.exe, *.dll, *.pyd |
+            Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -eq 'NotSigned' } |
+            ForEach-Object { [IO.Path]::GetRelativePath($env:GITHUB_WORKSPACE, $_.FullName) })
+          foreach ($exe in 'WingmanAiCore.exe', 'WingmanAiInput.exe') {
+            if (-not ($files | Where-Object { (Split-Path $_ -Leaf) -eq $exe })) {
+              throw "$exe is missing or already signed"
+            }
+          }
+          Write-Host "$($files.Count) unsigned binaries to sign"
+          $delimiter = "FILES_$([guid]::NewGuid().ToString('N'))"
+          "files<<$delimiter" >> $env:GITHUB_OUTPUT
+          $files >> $env:GITHUB_OUTPUT
+          $delimiter >> $env:GITHUB_OUTPUT
+
       - name: Sign
-        env:
-          CERTIFICATE_HOST: ${{ secrets.SM_HOST }}
-          CERTIFICATE_HOST_API_KEY: ${{ secrets.SM_API_KEY }}
-          CERTIFICATE_SHA1_HASH: ${{ secrets.SM_CODE_SIGNING_CERT_SHA1_HASH }}
-          CLIENT_CERTIFICATE: ${{ secrets.SM_CLIENT_CERT_FILE_B64 }}
-          CLIENT_CERTIFICATE_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
         uses: ./.github/actions/code-sign
         with:
-          path-to-binary: 'WingmanAiCore/WingmanAiCore.exe'
+          files: ${{ steps.unsigned.outputs.files }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE_NAME }}
 
       - name: Set artifact name
         id: artifact
@@ -105,7 +150,7 @@ jobs:
           retention-days: 5
 
       - name: Delete unsigned intermediate artifact
-        uses: geekyeggo/delete-artifact@v5
+        uses: geekyeggo/delete-artifact@v6
         with:
           name: core-windows-unsigned
 
@@ -115,35 +160,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
         run: |
           pip install awscli
-          aws s3 cp WingmanAiCore/ \
-            "s3://wingman-staging/core/${{ github.sha }}/windows-x86_64/" \
-            --recursive \
-            --endpoint-url "https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com"
-          echo "${{ github.sha }}" > latest-windows.txt
-          aws s3 cp latest-windows.txt \
-            "s3://wingman-staging/core/latest-windows.txt" \
-            --endpoint-url "https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com"
-
-      - name: Clean up old staging builds
-        shell: bash
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-        run: |
-          R2_ENDPOINT="https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com"
-          CURRENT_SHA="${{ github.sha }}"
-
-          # List all SHA directories and delete any that aren't the current build
-          SHAS=$(aws s3 ls "s3://wingman-staging/core/" --endpoint-url "$R2_ENDPOINT" \
-            | grep 'PRE ' | awk '{print $2}' | sed 's|/||' | grep -v '^latest')
-
-          for SHA in $SHAS; do
-            if [ "$SHA" != "$CURRENT_SHA" ]; then
-              echo "Deleting old staging: core/$SHA/"
-              aws s3 rm "s3://wingman-staging/core/${SHA}/" \
-                --recursive --endpoint-url "$R2_ENDPOINT"
-            fi
-          done
+          bash .github/scripts/stage-core.sh "${{ inputs.channel }}" windows-x86_64 WingmanAiCore

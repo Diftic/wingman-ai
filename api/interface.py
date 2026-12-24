@@ -1,15 +1,25 @@
-from typing import Optional
+from typing import Literal, Optional, Union
 from typing_extensions import Annotated, TypedDict
-from pydantic import Base64Str, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    Base64Str,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 from api.enums import (
+    DecisionModelProvider,
     VoiceCloneState,
     ConversationProvider,
     CoreState,
     ImageGenerationProvider,
     ImageStyle,
+    HudAlign,
     LocalAiMode,
     PocketTtsQuality,
     ScGameLogRulesProblem,
+    ScTelemetryState,
     SkillRequirement,
     StarCitizenFeatureKind,
     SpokenLanguage,
@@ -23,6 +33,7 @@ from api.enums import (
     WingmanInitializationErrorType,
     WingmanProTtsProvider,
     PerplexityModel,
+    RecordingDevice,
 )
 
 
@@ -70,6 +81,9 @@ class SystemCore(TypedDict):
     gpu_name: Optional[str]
     is_dev: bool
     """True when Core runs from source (not a bundled/frozen build)."""
+    hud_supported: bool
+    """The HUD can run here (hud_server.platform): Windows, macOS, Linux with
+    X11 or XWayland. The client shows the HUD settings only then."""
 
 
 class SystemInfo(BaseModel):
@@ -206,6 +220,10 @@ class ParakeetSettings(BaseModel):
     """Where a Parakeet server runs when `run_locally` is off. Empty until
     the user fills it in; nothing is contacted before that."""
     port: int = 9876
+    model: str
+    """The model name sent to that server. A server that hosts several models
+    (oMLX, LM Studio) wants its own id, e.g. `parakeet-tdt-0.6b-v3`. Its API
+    key, if it needs one, is the secret `parakeet`."""
 
 
 class ParakeetSttConfig(BaseModel):
@@ -279,6 +297,9 @@ class ElevenlabsVoiceSettingsConfig(BaseModel):
 
     use_speaker_boost: bool
     """Adds a delay to the playback"""
+
+    speed: Annotated[float, Field(strict=True, ge=0.7, le=1.2)]
+    """Speaking rate, 1.0 is normal. 0.7 - 1.2, the range every model takes."""
 
 
 class ElevenlabsConfig(BaseModel):
@@ -530,6 +551,49 @@ class SoundConfig(BaseModel):
     """The volume for playback. 0.0 - 1.0"""
 
 
+class CommandJoystickConfig(BaseModel):
+    button: Optional[int] = None
+    """The joystick button to press. Optional."""
+
+    name: Optional[str] = None
+    """The joystick name to use. Optional."""
+
+    guid: Optional[str] = None
+    """The joystick GUID to use. Optional."""
+
+
+class KeyStroke(BaseModel):
+    """One keyboard key. On Windows left and right Ctrl (also Alt, Enter and
+    the arrows against the numpad) share a scan code and differ only in
+    `extended`, so a key is the pair, never the scan code alone."""
+
+    scan_code: Optional[int] = None
+    """None: the key is known by name only (templates, and keys saved without
+    a code before 3.2.12). It is then looked up on the machine that runs it,
+    since scan codes differ between Windows, macOS and Linux."""
+    extended: bool
+    name: str
+    """Shown to the user. Matching uses scan_code and extended when there is a
+    scan code."""
+
+
+class InputBinding(BaseModel):
+    """One way to trigger something: a key combination, a mouse button or a
+    joystick button. Mouse and joystick may come with keyboard keys that must
+    be held as well, like Ctrl + Mouse 4."""
+
+    device: RecordingDevice
+    keys: list[KeyStroke]
+    """Keyboard: the whole combination. Mouse and joystick: the keys held with
+    the button, usually none."""
+
+    mouse_button: Optional[str] = None
+    """Set when device is mouse."""
+
+    joystick: Optional[CommandJoystickConfig] = None
+    """Set when device is joystick."""
+
+
 class VoiceActivationSettings(BaseModel):
     """Hands-free listening. Off means the user holds a wingman's record key.
     Which provider transcribes is not decided here but in ``SttSettings``:
@@ -538,10 +602,9 @@ class VoiceActivationSettings(BaseModel):
     enabled: bool
     """Whether to use voice activation or not. If you disable this, you need to use the record key to record your voice."""
 
-    mute_toggle_key: str
-    """If you want to use a key to toggle the microphone on/off, you can set it here. This is useful if you want to use voice activation but also want to be able to talk to other people without the Wingman interfering."""
-
-    mute_toggle_key_codes: Optional[list[int]] = None
+    mute_toggle_bindings: list[InputBinding]
+    """Keys that switch the microphone on and off while voice activation is on,
+    to talk to other people without the Wingman listening."""
 
     sensitivity: float = 0.5
     """How easily the voice detector opens: 0 needs a clear voice, 1 opens on a
@@ -702,7 +765,12 @@ class CommandKeyboardConfig(BaseModel):
     """The hotkey codes. Can be a single key like 65 or a combination like 162+160+65. Optional."""
 
     hotkey_extended: Optional[bool] = None
-    """Whether the hotkey is an extended key. Optional."""
+    """Whether the hotkey is an extended key. Optional. One flag for the whole
+    combination: older recordings only. A combination with `keys` ignores it."""
+
+    keys: Optional[list[KeyStroke]] = None
+    """The keys with an extended flag each, written by recordings since 3.2.12.
+    None in older actions, which then play exactly as they always did."""
 
     hold: Optional[float] = None
     """The duration the key will be pressed in seconds. Optional."""
@@ -731,17 +799,6 @@ class CommandMouseConfig(BaseModel):
     """The x, y coordinates to move the mouse to on the screen, expected [x,y] format in yaml.  Must have associated button press to work."""
 
 
-class CommandJoystickConfig(BaseModel):
-    button: Optional[int] = None
-    """The joystick button to press. Optional."""
-
-    name: Optional[str] = None
-    """The joystick name to use. Optional."""
-
-    guid: Optional[str] = None
-    """The joystick GUID to use. Optional."""
-
-
 class CommandSkillActionConfig(BaseModel):
     skill_name: str
     """The Skill class name that owns the @command_action function (e.g. 'Timer')."""
@@ -751,7 +808,25 @@ class CommandSkillActionConfig(BaseModel):
     """Static parameter values for the function, keyed by parameter name."""
 
 
+class StarCitizenAction(BaseModel):
+    action_name: str = Field(min_length=1, max_length=256)
+    hold_ms: Optional[int] = Field(default=None, ge=0, le=10000)
+
+
+class StarCitizenActionInfo(BaseModel):
+    action_name: str
+    category: str
+    holdable: bool
+    asks_first: bool
+    """A command with it always asks the player before it runs, whatever its `confirm` says."""
+
+
 class CommandActionConfig(BaseModel):
+    sc_action: Optional[StarCitizenAction] = None
+    """A Star Citizen action the game does through its telemetry API, selected by the player. With `keyboard` in
+    the same step (or `mouse`), that input is the fallback: used only when the game cannot be asked (game actions
+    off, no connection, the action gone in a patch), never as well. Steps one after another combine both."""
+
     keyboard: Optional[CommandKeyboardConfig] = None
     """The keyboard configuration for this action. Optional."""
 
@@ -815,6 +890,8 @@ class CommandConfig(BaseModel):
     """Optional: Faster - like Voice Attack! Provide phrases that will instantly activate the command (without AI roundtripping). You need to say the exact phrase to execute the command"""
     force_instant_activation: Optional[bool] = False
     """Optional: If true, the command will only be executed if the exact phrase is said. If false, the command will be executed if the exact phrase is said, or if the AI thinks it makes sense based on name and context."""
+    confirm: Optional[bool] = False
+    """Ask the player before the command runs, every time and whoever starts it. It runs after a yes."""
     responses: Optional[list[str]] = None
     """Optional: Provide responses that will be used when the command is executed. A random one will be chosen (if multiple)."""
     additional_context: Optional[str] = None
@@ -889,6 +966,62 @@ class CustomProperty(BaseModel):
     """Marks the property as required in the UI."""
     options: Optional[list[LabelValuePair]] = None
     """If property_type is set to 'single_select', you can provide options here. May also hold meta information for other property types like "multiple" for voice_selection."""
+    group: Optional[str] = None
+    """The id of a group from the skill's `property_groups`. None shows the property above all groups."""
+    platforms: Optional[list[str]] = None
+    """The systems the property is offered on: 'windows', 'darwin' (macOS), 'linux'. Core drops it elsewhere. None offers it everywhere."""
+
+    @field_validator("group", mode="before")
+    @classmethod
+    def _group_id(cls, group):
+        # A typo in a manifest must not cost the skill: anything but an id
+        # shows the property ungrouped.
+        return group if isinstance(group, str) and group else None
+
+
+class CustomPropertyGroup(BaseModel):
+    """A heading in the UI that custom properties are grouped under."""
+
+    id: str
+    """Unique within the skill. Properties name it in their `group`."""
+    name: str
+    """The heading displayed in the UI."""
+    hint: Optional[str] = None
+    """A line below the heading."""
+    toggle: Optional[str] = None
+    """The id of a boolean property that turns the whole group on or off. The UI shows it as the switch in the heading."""
+    requires: Optional[list[SkillRequirement]] = None
+    """Core services the group's settings need switched on, like the Star Citizen log reader. While one is off,
+    the client moves the group into a folded section that says what to switch on. None means none."""
+
+
+class EventSwitches(BaseModel):
+    """Marks a skill whose grouped boolean settings switch reactions on, on every Wingman by itself: two
+    Wingmen with the same switch on both react. The client then warns which switches are on twice."""
+
+    master: Optional[str] = None
+    """A boolean setting that switches all reactions of the Wingman off, like "Speak about events on its own"."""
+
+
+class SharedEventSwitch(BaseModel):
+    """A reaction switch that is on for more than one Wingman of a config: each of them reacts."""
+
+    property_id: str
+    name: str
+    group: Optional[str] = None
+    """The name of the switch's group, for the UI."""
+    wingmen: list[str]
+
+
+class EventSkillWingman(BaseModel):
+    """A Wingman of a config that could react with a skill that has `event_switches`, and whether it does."""
+
+    wingman_file: WingmanConfigFileInfo
+    enabled: bool
+    """The skill is on for this Wingman."""
+    reacts_to: list[SkillRequirement]
+    """The services whose events it speaks about right now. Empty although the skill is on: its master switch or
+    every group is off, or the services do not run."""
 
 
 class LocalizedMetadata(BaseModel):
@@ -907,6 +1040,8 @@ class SkillConfig(CustomClassConfig):
     """An additional prompt that extends the system prompt of the Wingman."""
     custom_properties: Optional[list[CustomProperty]] = None
     """You can add custom properties here to use in your custom skill class."""
+    property_groups: Optional[list[CustomPropertyGroup]] = None
+    """Groups for the custom properties, in the order the UI shows them. None shows all properties ungrouped."""
     hint: Optional[LocalizedMetadata] = None
     examples: Optional[list[LocalizedMetadata]] = None
     platforms: Optional[list[str]] = None
@@ -915,6 +1050,17 @@ class SkillConfig(CustomClassConfig):
     """Core services that must be switched on in the settings, like the HUD or
     the Star Citizen log reader. The client greys the skill out until they are.
     None means the skill needs none."""
+    event_switches: Optional[EventSwitches] = None
+    """Set when every Wingman with this skill reacts on its own to the switches in its property groups: the
+    client warns about a switch that is on for two Wingmen. None for every other skill."""
+    requires_any: Optional[list[SkillRequirement]] = None
+    """Core services of which at least one must be switched on, like the Star
+    Citizen log reader or its telemetry for a skill that reads both. The client
+    greys the skill out until one is. None means no such choice."""
+    requires_mcp: Optional[list[str]] = None
+    """Names of the MCP servers (mcp.yaml) the skill works through. The client
+    switches them on for the Wingman together with the skill, and says so when
+    one is off. None means the skill needs none."""
     auto_activate: Optional[bool] = False
     """If True, this skill's tools are always available without LLM activation.
     Use for event-driven skills or skills that should always be active when enabled.
@@ -945,6 +1091,44 @@ class SkillConfig(CustomClassConfig):
     without this field are treated as legacy (pre-v3) and are not loaded. Current: 3."""
     version: Optional[str] = None
     """Optional skill release version (free-form, e.g. '2.0.1'). Used for telemetry only."""
+
+    @field_validator("property_groups", mode="before")
+    @classmethod
+    def _usable_property_groups(cls, groups):
+        # A broken group must not cost the skill: it is left out, and its
+        # properties are shown ungrouped. The first of two equal ids wins.
+        if not isinstance(groups, list):
+            return None
+        usable = []
+        seen = set()
+        for group in groups:
+            if isinstance(group, CustomPropertyGroup):
+                group = group.model_dump()
+            if not isinstance(group, dict):
+                continue
+            group_id, name = group.get("id"), group.get("name")
+            hint, toggle = group.get("hint"), group.get("toggle")
+            if not (isinstance(group_id, str) and group_id and isinstance(name, str) and name):
+                continue
+            if group_id in seen:
+                continue
+            seen.add(group_id)
+            usable.append(
+                {
+                    "id": group_id,
+                    "name": name,
+                    "hint": hint if isinstance(hint, str) else None,
+                    "toggle": toggle if isinstance(toggle, str) and toggle else None,
+                    # Only services Core knows: an unknown one would fold the group away for good.
+                    "requires": [
+                        getattr(r, "value", r)
+                        for r in group.get("requires") or []
+                        if getattr(r, "value", r) in {e.value for e in SkillRequirement}
+                    ]
+                    or None,
+                }
+            )
+        return usable or None
 
 
 class SkillToolInfo(BaseModel):
@@ -1036,6 +1220,9 @@ class McpServerConfig(BaseModel):
 
     description: Optional[str] = None
     """Brief description of what this MCP server provides."""
+
+    hint: Optional[LocalizedMetadata] = None
+    """What the user has to set up for this server, shown in the UI. The model does not see it."""
 
     type: McpTransportType
     """Transport type: 'http' for hosted servers, 'stdio' for local processes, 'sse' for Server-Sent Events."""
@@ -1159,6 +1346,9 @@ class McpServerState(BaseModel):
     error: Optional[str] = None
     """Error message if connection failed."""
 
+    not_running: bool
+    """A server on this computer whose program does not run: no error, Wingman connects once it does."""
+
     oauth: Optional["McpOAuthStatus"] = None
     """OAuth state, present only for servers whose auth is 'oauth'."""
 
@@ -1250,10 +1440,20 @@ class McpConfig(BaseModel):
     """List of all available MCP server configurations."""
 
 
+class HudConfig(BaseModel):
+    """A Wingman's use of the shared HUD containers."""
+
+    chat: bool
+    """Show the conversation in the shared chat container."""
+    info: bool
+    """Give the Wingman the info panel tools."""
+
+
 class NestedConfig(BaseModel):
     prompts: PromptConfig
     sound: SoundConfig
     features: FeaturesConfig
+    hud: HudConfig
     openai: OpenAiConfig
     mistral: MistralConfig
     groq: GroqConfig
@@ -1316,14 +1516,9 @@ class WingmanConfig(NestedConfig):
     """The "friendly" name of this Wingman. Can be changed by the user."""
     description: Optional[str] = None
     """A short description of this Wingman."""
-    record_key: Optional[str] = None
-    """The "push-to-talk" key for this wingman. Keep it pressed while talking! Don't use the same key for multiple wingmen!"""
-    record_key_codes: Optional[list[int]] = None
-    """The "push-to-talk" key code for this wingman. Keep it pressed while talking! Don't use the same key for multiple wingmen!"""
-    record_mouse_button: Optional[str] = None
-    """The "push-to-talk" mouse button for this wingman. Keep it pressed while talking! Don't use the same button for multiple wingmen!"""
-    record_joystick_button: Optional[CommandJoystickConfig] = None
-    """The "push-to-talk" joystick config for this wingman. Keep it pressed while talking! Don't use the same button for multiple wingmen!"""
+    record_bindings: list[InputBinding]
+    """The "push-to-talk" keys, mouse and joystick buttons for this wingman.
+    Keep one pressed while talking. Each binding belongs to one wingman only."""
     is_voice_activation_default: Optional[bool] = None
     """If voice activation is enabled and this is true, the Wingman will listen to your voice by default and without saying its name."""
     persistent_memory: bool = True
@@ -1423,6 +1618,124 @@ class HudServerSettings(BaseModel):
     """Which screen/monitor to render the HUD on (1 = primary, 2 = secondary, etc.)."""
 
 
+class HudArea(BaseModel):
+    """Where a shared HUD container lives, in pixels on the HUD monitor."""
+
+    x1: int
+    """Left edge."""
+    y1: int
+    """Top edge."""
+    x2: int
+    """Right edge. The container is x2 - x1 wide."""
+    y2: int
+    """Bottom edge. The container grows up to y2 - y1 high."""
+    align: HudAlign
+    """Where the container sits in its area when its content is shorter."""
+
+
+class HudStyle(BaseModel):
+    """The look of every HUD window, skill groups included unless they set their own."""
+
+    font_size: int
+    font_family: str
+    accent_color: str
+    """Titles and highlights (hex)."""
+    bg_color: str
+    """Background (hex, #RRGGBB)."""
+    bg_opacity: int
+    """Background transparency only, 0-100. Text and borders stay."""
+    text_color: str
+    border_radius: int
+    content_padding: int
+    opacity: int
+    """Transparency of the whole window, text included, 0-100."""
+    typewriter_effect: bool
+
+
+class HudProfile(BaseModel):
+    """Layout and look of the HUD, applied when a config (channel) loads."""
+
+    id: str
+    name: str
+    is_default: bool
+    """Applies to every config no profile names. Exactly one profile has it."""
+    configs: list[str]
+    """Names of the configs this profile applies to."""
+    chat: HudArea
+    """The chat container all Wingmen share."""
+    info: HudArea
+    """The info panel container all Wingmen share."""
+    style: HudStyle
+    max_display_time: float
+    """Seconds a chat message stays when no audio plays."""
+    audio_stop_delay: float
+    """Seconds a chat message stays after the Wingman stops speaking."""
+    display_tool_names: bool
+    """Show tool names instead of skill/server names on the chat message."""
+    user_name: str
+    """What the chat calls the user. Empty: the account name the client is
+    signed in with, or "User" without one."""
+    chat_flow: bool
+    """Show the conversation as a running chat, earlier messages above the
+    newest. Off: the chat shows only the newest message."""
+    restore_info_items: bool
+    """Bring info panels back after Core restarts."""
+
+
+class HudProfilesState(BaseModel):
+    """The HUD profiles and what Core currently does with them."""
+
+    profiles: list[HudProfile]
+    active_profile_id: Optional[str]
+    """The profile the config whose Wingmen are loaded uses. None until a
+    config's Wingmen load (on start, before the client signs in)."""
+    preview_profile_id: Optional[str]
+    """The profile shown as preview panels, None when no preview runs."""
+    hud_available: bool
+    """The HUD server runs (switched on, on an OS the HUD supports)."""
+
+
+class ObsSource(BaseModel):
+    """A page of the client's to show in OBS: a tile of the cockpit, or all of it."""
+
+    name: str
+    path: str
+    """/panel/<cockpit>/<tile> or /overlay/<cockpit> (its src/lib/Telemetry/view.ts)."""
+    x: float
+    """Its place in parts of the OBS canvas, 0 to 1, like the other three."""
+    y: float
+    w: float
+    h: float
+
+
+class ObsSendResult(BaseModel):
+    status: Literal["sent", "not_running", "server_off", "wrong_password", "failed"]
+    """server_off: OBS's WebSocket server is not switched on in OBS."""
+    scene: Optional[str]
+    """The scene of OBS the sources are in now; None when they were not sent."""
+    may_need_restart: bool
+    """OBS may show the sources only after it was started again (its first browser source, on a Mac)."""
+
+
+class ObsState(BaseModel):
+    """Whether the cockpit can be sent to OBS, for the hint beside it."""
+
+    ready: bool
+    """OBS runs and lets Wingman in."""
+    switched_on: bool
+    """OBS's WebSocket server is switched on in OBS's settings; OBS may still not run."""
+
+
+class CreateHudProfileRequest(BaseModel):
+    name: str
+    copy_from: Optional[str] = None
+    """Id of the profile to copy. Without it the new profile starts from the template."""
+
+
+class HudProfilePreviewRequest(BaseModel):
+    enabled: bool
+
+
 class DetectContextSizeRequest(BaseModel):
     host: str
     port: int
@@ -1479,28 +1792,49 @@ class LlamaCppSettings(BaseModel):
         return self.mode != LocalAiMode.SERVER
 
 
-class SystemOneSettings(BaseModel):
-    """The System One model: a decision layer in front of the main model.
+class DecisionModelOpenRouterSettings(BaseModel):
+    model: str
+    """OpenRouter id of the decision model, e.g. `~typesafe/jev-latest` or
+    `cloudflare/clef-flash`. Its key is the secret `openrouter`, the same one
+    the main model uses."""
 
-    A System One model answers typed questions instead of writing text — which
+
+class DecisionModelServerSettings(BaseModel):
+    endpoint: str
+    """Where a server of the user's answers `/v1/systemone`, e.g.
+    `http://127.0.0.1:8000/v1` for oMLX. With or without the `/v1`. Empty
+    until the user fills it in; nothing is contacted before that."""
+    model: str
+    """The model name sent to that server. Its API key, if it needs one, is
+    the secret `decision_model_server`."""
+
+
+class DecisionModelSettings(BaseModel):
+    """The decision model: a layer in front of the main model.
+
+    A decision model answers typed questions instead of writing text — which
     command was asked for, which skills a turn needs, whether the microphone
     heard a request at all, whether a heard word is a game name. It answers in
     about 300 ms where a chat model takes over a second, and it cannot return
     a value outside the options it was given.
 
-    Which model that is comes from the subscription, not from here: it is a
-    fixed role like transcription and speech, so it can be changed in /admin
-    without a Wingman release. The user's choice is whether to use one at all.
+    Who answers is `provider`: the Wingman Subscription, where the plan picks
+    the model and /admin can change it without a Wingman release, or
+    OpenRouter or a server of the user's, where the user names it.
     """
 
-    enabled: bool
-    """Whether any of Core's decisions may go to the System One model.
+    provider: DecisionModelProvider
+    """Who answers. The Wingman Subscription unless the user picked another."""
 
-    The master switch. The decisions it takes are spread over the turn —
-    before the main model, during transcription, inside skills — and a toggle
-    per place would be a settings page nobody could reason about. Off means
-    every one of those places decides the way it did before, which is always
-    a working path and never an error."""
+    openrouter: DecisionModelOpenRouterSettings
+    server: DecisionModelServerSettings
+
+    enabled: bool
+    """Whether any of Core's decisions may go to the decision model.
+
+    The master switch over the four below, one per place it decides. Off
+    means every one of those places decides the way it did before, which is
+    always a working path and never an error."""
 
     commands: bool
     """Whether the model is asked which command a request means, before the
@@ -1517,6 +1851,20 @@ class SystemOneSettings(BaseModel):
     spoken confirmation after 1.49 s instead of 2.13 s. A request that is not
     a command costs 0.46 s and changes nothing. For someone who only talks to
     their Wingman, that is all it ever does."""
+
+    wingman_choice: bool
+    """Whether the model picks the Wingman for a sentence from the global
+    push-to-talk key that names none, when no Wingman has the star. Off,
+    such a sentence goes to nobody."""
+
+    vocabulary: bool
+    """Whether the model confirms the game names the speech recognition
+    corrects ("cutless" to Cutlass). Off, the matcher decides alone."""
+
+    skills: bool
+    """Whether skills may ask the model (`self.wingman.system_one`): UEX Corp
+    matching a ship or place, Spotify a playlist, the HUD a panel. Off, each
+    skill decides the way it does without it."""
 
 
 class OtherLanguageSetting(BaseModel):
@@ -1566,6 +1914,9 @@ class StarCitizenFeature(BaseModel):
     """Switched on when the user says they play Star Citizen."""
     requires: list[SkillRequirement]
     """Settings the feature needs switched on, e.g. the log reader."""
+    requires_any: list[SkillRequirement]
+    """Settings of which the feature needs at least one switched on, e.g. the
+    log reader or the telemetry."""
     star_citizen: bool = True
     """False for a feature that works without the game, like the HUD. The
     answer to "Do you play Star Citizen?" leaves it as it is."""
@@ -1630,6 +1981,381 @@ class ScGameLogStatus(BaseModel):
     """Why the reader cannot run, e.g. its database cannot be opened."""
 
 
+class ScTelemetrySettings(BaseModel):
+    """Star Citizen telemetry over authenticated loopback gRPC at about 20 Hz."""
+
+    enabled: bool
+    port: int = Field(ge=1, le=65535)
+    confirmation_seconds: int = Field(ge=5, le=60)
+    actions: bool
+    """Let the player's own commands trigger the game's actions (lights, scanner, ...)
+    through the telemetry API: writes `server.game.telemetry.trigger.actions.enabled`
+    into the game's user.cfg. Every action still needs the player's own order or yes."""
+
+
+class ScTelemetryLiveField(BaseModel):
+    """One value of the live telemetry view, named and formatted by CIG's field catalog."""
+
+    id: str
+    label: str
+    value: str
+    level: Optional[str] = None
+    """warning, danger or critical when the catalog's default threshold trips."""
+    number: Optional[float] = None
+    """The value in the units shown, for dials and tapes; None for words."""
+    ratio: Optional[float] = None
+    """0 to 1 for a ratio or a gauge (current of max), for bars."""
+    source: str
+    """Where in the game's frame the value comes from: its path, or for a derived value what it reads."""
+    raw: str
+    """The value as the game sends it (for a derived value: as read from the frame), in JSON."""
+
+
+class ScTelemetryLiveGroup(BaseModel):
+    """One thing a player looks at: flight, altitude, fuel, defense, systems, power, quantum, weapons, assists,
+    vehicle, vitals, environment, location, contract, player or performance (services/sc_telemetry/live.py GROUPS)."""
+
+    id: str
+    fields: list[ScTelemetryLiveField]
+
+
+class ScTelemetryCatalogField(BaseModel):
+    """One value the live view can show, whether the game sends it right now or not: for picking values in the
+    cockpit editor (services/sc_telemetry/live.py catalog)."""
+
+    id: str
+    group: str
+    label: str
+    long_label: str
+
+
+class ScTelemetryPanelSlot(BaseModel):
+    group: str
+    size: str
+    """regular or compact: how the group shows when it is not the panel's main instrument."""
+
+
+class ScTelemetryPanel(BaseModel):
+    """The groups that matter for one mode and situation, in the order they matter; the first the frame can fill
+    is the main instrument."""
+
+    mode: str
+    situation: Optional[str]
+    """None: the mode's own panel, without a situation."""
+    groups: list[ScTelemetryPanelSlot]
+
+
+class ScCockpitInjury(BaseModel):
+    """One injured body part as the Game.log reported it (services/sc_telemetry/cockpit.py)."""
+
+    part: str
+    """head, torso, left_arm, right_arm, left_leg or right_leg."""
+    severity: str
+    """minor, moderate or severe, in the game's words, lower case."""
+    tier: Optional[int]
+    """The treatment tier the game asks for: 1 needs the best med bed, 3 the least. None: the log named none."""
+    since: Optional[float]
+    """Unix time the log reported it; None when that is not known."""
+
+
+class ScCockpitContract(BaseModel):
+    """A contract the Game.log saw accepted and not yet ended."""
+
+    id: str
+    name: str
+    objectives: list[str]
+    """The open objectives, the latest last."""
+
+
+class ScCockpitMoney(BaseModel):
+    """The latest change of money, from the log (reward, fine, purchase) or the telemetry's wallet."""
+
+    amount: float
+    """aUEC, negative when money went out."""
+    at: float
+    text: str
+
+
+class ScCockpitHand(BaseModel):
+    """What the player holds: a weapon, a tool, a drink."""
+
+    item: str
+    """Its name in the game."""
+    class_name: str
+    """The game's class of it, e.g. behr_rifle_ballistic_01."""
+    since: Optional[float]
+
+
+class ScCockpitGameLog(BaseModel):
+    """What Star Citizen's Game.log knows now and the telemetry does not, for the cockpit. Values are the last the
+    log reported, not continuous readings."""
+
+    available: bool
+    """False while no Game.log was read (reader off, no game): every value below is then empty."""
+    source: str
+    """game, simulator or preview."""
+    environment: Optional[str]
+    """LIVE, PTU, ... (SIMULATOR for the simulator); None without a log."""
+    injuries: list[ScCockpitInjury]
+    """Injured body parts, head to foot. Healed in a med bed or by a respawn, they are gone."""
+    armistice: Optional[bool]
+    """Inside an armistice zone (combat prohibited); None: the log has not said."""
+    restricted: Optional[bool]
+    """Inside a restricted area; None: the log has not said."""
+    monitored: Optional[bool]
+    """In monitored space (comm array up); None: the log has not said."""
+    jurisdiction: Optional[str]
+    location: Optional[str]
+    """Where the player arrived last (a station, a city), None once they left or when unknown."""
+    system: Optional[str]
+    ship: Optional[str]
+    """The ship the player is aboard, as the game names it; None when not aboard one."""
+    own_ship: Optional[bool]
+    """Whether that ship is the player's own; None when not known."""
+    contracts: list[ScCockpitContract]
+    crime_stat_raised_at: Optional[float]
+    """Unix time the log last said the CrimeStat went up; None when it has not."""
+    last_money: Optional[ScCockpitMoney]
+    """None until money moved."""
+    in_hand: Optional[ScCockpitHand]
+    """None with empty hands, or when the log has not said."""
+
+
+class ScCockpitEvent(BaseModel):
+    """One line of the cockpit's event log: from the Game.log, the telemetry or the cockpit's own watch."""
+
+    id: str
+    """Stable for the same event, for keys and to tell new lines from old."""
+    at: float
+    """Unix time it happened."""
+    kind: str
+    """What happened, in snake_case, to translate or give an icon: the telemetry's event ids (shields_down,
+    jump_started, ...), the log's (injury, mission_accepted, armistice_zone_entered, weapon_drawn, hangar_ready, ...)
+    and the cockpit's (missile_inbound, gear_down_airborne)."""
+    text: str
+    """The line in English, ready to show, e.g. "Minor injury: torso – tier 3"."""
+    tone: str
+    """info, good, warning, danger or critical."""
+    source: str
+    """log, telemetry or cockpit."""
+    data: dict[str, Union[str, int, float, bool]]
+    """The values behind the text a client may want (part, tier, amount, item, ...)."""
+
+
+class ScCockpitAlert(BaseModel):
+    """Something that holds right now, worst first in the list: a missile inbound is critical, the cockpit may turn
+    red for it."""
+
+    id: str
+    """missile_inbound, locked_on, under_fire, shields_down, proximity, low_fuel, gear_down_airborne, suit_oxygen,
+    health_low, downed or dead."""
+    tone: str
+    """warning, danger or critical."""
+    text: str
+    since: float
+    """Unix time it began."""
+
+
+class ScTelemetryTrend(BaseModel):
+    """One number of the game's debug statistics over time (services/sc_telemetry/performance.py)."""
+
+    id: str
+    """The value's id, as in the live view's group performance: fps, frame_ms, ping, server_fps and so on."""
+    label: str
+    long_label: str
+    unit: Optional[str]
+    """None for a plain count."""
+    precision: int
+    """Decimals the value is shown with."""
+    value: str
+    """What it is now, formatted as in the live view; "—" when the game sends none."""
+    number: Optional[float]
+    """What it is now, in the unit shown; None when the game sends none."""
+    minimum: Optional[float]
+    average: Optional[float]
+    maximum: Optional[float]
+    """The lowest, the average and the highest of the samples asked for; None without any."""
+    limit: Optional[float]
+    """The value's own ceiling where it has one (video memory: the budget); None otherwise."""
+    values: list[Optional[float]]
+    """One per entry of `ScTelemetryTrends.times`, oldest first. None: the game sent no value then, which draws
+    as a gap, never as zero."""
+
+
+class ScTelemetryTrendMark(BaseModel):
+    """Something that happened during the trend and explains a step in it."""
+
+    time: float
+    kind: str
+    """shard: the player came onto another shard."""
+    text: str
+    """For a shard, its name."""
+
+
+class ScTelemetryTrends(BaseModel):
+    """The game's debug statistics over the last seconds, for drawing each as a trend."""
+
+    state: str
+    """reporting: the game sends the statistics. off: it sends telemetry without them, so its option Game
+    Telemetry Debug Info is off. no_game: no telemetry at all."""
+    seconds: float
+    """The time span the samples cover, as asked for and at most ten minutes."""
+    interval_seconds: float
+    """The time between two samples."""
+    now: float
+    """Core's Unix time of this answer: the right edge of a trend."""
+    times: list[float]
+    """The Unix time of each sample, oldest first. A span without samples (the game was closed, the option was
+    off) is simply missing."""
+    series: list[ScTelemetryTrend]
+    marks: list[ScTelemetryTrendMark]
+    shard: Optional[str]
+    shard_id: Optional[str]
+    universe_time: Optional[str]
+    """The in-game universe's date and time, YYYY-MM-DD HH:MM:SS."""
+
+
+class ScTelemetryLive(BaseModel):
+    """What the game sends right now, for the live telemetry view."""
+
+    live: bool
+    """Frames are coming; the groups are empty otherwise."""
+    vehicle: Optional[str] = None
+    frames: int
+    """Frames read since Core started: when it grows, new data came."""
+    age_seconds: Optional[float] = None
+    """Seconds since the last frame; None before the first."""
+    groups: list[ScTelemetryLiveGroup]
+    mode: Optional[str]
+    """The mode that fits what the player does: on_foot, ship, turret (a gunner's seat or a small ship's remote
+    turret) or ground_vehicle (hover bikes, rovers) (services/sc_telemetry/situation.py MODES); None before the
+    first frame."""
+    situation: Optional[str]
+    """What the moment is about within the mode: combat on foot; combat, quantum or landing in a ship; turret and
+    ground_vehicle have none. None for the mode's own panel."""
+    activity: Optional[str]
+    """What the player is doing right now, finer than mode and situation, in short snake_case
+    (services/sc_telemetry/situation.py ACTIVITIES, e.g. dead, downed, suffocating, eva, indoors, gunner, riding,
+    weapons_lock): for the cockpit to show; it switches nothing."""
+    frame: Optional[dict] = None
+    """The raw frame as the game sent it, only when asked for (raw=true)."""
+    gamelog: ScCockpitGameLog
+    """What the Game.log knows now: injuries, zones, the ship aboard, contracts, money."""
+    events: list[ScCockpitEvent]
+    """The latest events of the log, the telemetry and the cockpit, newest first, at most 20."""
+    alerts: list[ScCockpitAlert]
+    """What holds right now, worst first; empty while no frame comes."""
+    library_revision: int
+    """The revision of the player's cockpits (CockpitLibraryState): another one than the screen has means to read
+    them again."""
+    attribution: bool
+    """A screen beside the app shows Wingman's mark: the free plan (services/attribution.py)."""
+
+
+class CockpitLibraryState(BaseModel):
+    """The player's cockpits as Core keeps them for every screen (services/cockpit_library.py)."""
+
+    revision: int
+    """Grows with every change; 0 before the first."""
+    data: Optional[dict]
+    """The client's document (its src/lib/Telemetry/skin/shared.ts); None before the first change."""
+
+
+class CockpitLibraryUpdate(BaseModel):
+    base_revision: int
+    """The revision the change was made on; refused with 409 when it is no longer the current one."""
+    data: dict
+
+
+class ScSimulatorBeat(BaseModel):
+    """One step of a simulator scenario: what the player does, when and how long (seconds)."""
+
+    index: int
+    label: str
+    start: float
+    duration: float
+    mode: Optional[str]
+    """The mode the live detection shows for the most of this beat (on_foot, ship, turret or ground_vehicle);
+    None only before the first frame."""
+    situation: Optional[str]
+    """The situation it shows within that mode; None for the mode's own panel."""
+
+
+class ScSimulatorScenario(BaseModel):
+    """One situation of the game in the simulator's catalog (services/sc_telemetry/simulator.py CATALOG)."""
+
+    id: str
+    mode: str
+    """on_foot, ship, turret or ground_vehicle: the mode of the live telemetry it is built for. Each beat says
+    what it really shows."""
+    situations: list[str]
+    """The situations it brings on screen within that mode; an empty string is the mode's own panel."""
+    recordings: list[str]
+    """The recordings of the live game it rests on (tests/star_citizen/sc_telemetry_fixtures)."""
+    video: bool
+    """Whether a video of a recorded session was handed over too."""
+    playable: bool
+    """Built: offered in the controller. Otherwise it is still to build."""
+    duration: float
+    beats: list[ScSimulatorBeat]
+
+
+class ScSimulatorStatus(BaseModel):
+    """The telemetry simulator: whether it stands in for the game and where its play head is."""
+
+    active: bool
+    scenario: str
+    playing: bool
+    loop: bool
+    speed: float
+    speeds: list[float]
+    time: float
+    duration: float
+    beat: int
+    progress: float
+    """How far into the current beat, 0 to 1."""
+    repeat: Optional[int]
+    """The beat that plays over and over; None plays on."""
+    scenarios: list[ScSimulatorScenario]
+
+
+class ScSimulatorUpdate(BaseModel):
+    """A change to the simulator. Every field is optional: None leaves that part as it is."""
+
+    active: Optional[bool] = None
+    scenario: Optional[str] = None
+    playing: Optional[bool] = None
+    loop: Optional[bool] = None
+    speed: Optional[float] = None
+    beat: Optional[int] = None
+    """Jump to this beat and load its state at once."""
+    seek: Optional[float] = None
+    """Jump to this second of the scenario."""
+    repeat: Optional[int] = None
+    """Play this beat over and over; -1 plays on into the next beat when it ends."""
+    mode: Optional[str] = None
+    """Show this mode (with `situation`): loads the scenario and repeats the beat that shows it best, before the
+    other fields apply. 400 for a mode and situation the cockpit does not have."""
+    situation: Optional[str] = None
+    """With `mode`: the situation to show; None for the mode's own panel."""
+
+
+class ScTelemetryStatus(BaseModel):
+    """What Star Citizen's telemetry is doing, for the settings page."""
+
+    state: ScTelemetryState
+    released: bool
+    """False on a channel the feature has not reached yet (services/features.py):
+    the client shows nothing of it then."""
+    vehicle: Optional[str] = None
+    """The ship the pilot sits in, while live."""
+    detail: Optional[str] = None
+    """Why the stream is incompatible or unavailable, for a bug report."""
+    set_up_in: list[str]
+    """The game versions with telemetry on and a passphrase Wingman can read (user.cfg or the player's profile): the
+    settings need not ask for a passphrase or offer to set it up there."""
+
+
 class SettingsConfig(BaseModel):
     audio: Optional[AudioSettings] = None
     stt: SttSettings
@@ -1638,10 +2364,12 @@ class SettingsConfig(BaseModel):
     xvasynth: XVASynthSettings
     pocket_tts: PocketTTSSettings
     llama_cpp: LlamaCppSettings
-    system_one: SystemOneSettings
+    decision_model: DecisionModelSettings
     hud_server: HudServerSettings
+    hud_profiles: list[HudProfile]
     star_citizen: StarCitizenSettings
     sc_gamelog: ScGameLogSettings
+    sc_telemetry: ScTelemetrySettings
     debug_mode: bool
     streamer_mode: bool
     show_token_count: bool
@@ -1651,10 +2379,18 @@ class SettingsConfig(BaseModel):
     filler_responses: bool
     """Speak a short line, written by the support model in the user's language,
     while a slow tool runs and the Wingman has not said anything yet."""
+    elevated_input: Optional[bool] = None
+    """Windows: send commands and hear push-to-talk keys in a game that runs as
+    administrator, through the input helper next to Core. None follows the
+    update channel: on for unstable, off for production. The default is needed
+    because configs are written without None values, so a None never reaches
+    the file."""
     pronunciation: PronunciationSettings
-    cancel_tts_key: Optional[str] = None
-    cancel_tts_key_codes: Optional[list[int]] = None
-    cancel_tts_joystick_button: Optional[CommandJoystickConfig] = None
+    cancel_tts_bindings: list[InputBinding]
+    """Stop the Wingman mid-answer ("shut up"). One setting for every Wingman."""
+    global_ptt_bindings: list[InputBinding]
+    """Push-to-talk for every Wingman at once: hold it and say the Wingman's
+    name, like with voice activation."""
     user_name: Optional[str] = None
     hardware_scan_performed: bool = False
     spoken_language: SpokenLanguage

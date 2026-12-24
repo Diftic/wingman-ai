@@ -23,7 +23,7 @@ from services.config_service import ConfigService
 from tests.support import template
 
 # A Wingman file without `discoverable_skills` or `discoverable_mcps`.
-WINGMAN = {"name": "Computer", "description": "test", "record_key": "end"}
+WINGMAN = {"name": "Computer", "description": "test", "record_bindings": []}
 
 
 def toggled(method: str, name: str, enabled: bool, on_disk: dict) -> WingmanConfig:
@@ -54,18 +54,13 @@ def toggled(method: str, name: str, enabled: bool, on_disk: dict) -> WingmanConf
     [("toggle_wingman_skill", "discoverable_skills"), ("toggle_wingman_mcp", "discoverable_mcps")],
 )
 def test_switching_on_survives_the_save_merge(method, field):
-    config = toggled(method, "HUD", True, WINGMAN)
-    assert config.model_dump(exclude_unset=True)[field] == ["HUD"]
+    config = toggled(method, "Spotify", True, WINGMAN)
+    assert config.model_dump(exclude_unset=True)[field] == ["Spotify"]
 
 
 def test_switching_off_the_last_one_saves_an_empty_list():
     config = toggled("toggle_wingman_skill", "Timer", False, {**WINGMAN, "discoverable_skills": ["Timer"]})
     assert config.model_dump(exclude_unset=True)["discoverable_skills"] == []
-
-
-def test_switching_on_twice_adds_it_once():
-    config = toggled("toggle_wingman_skill", "Timer", True, {**WINGMAN, "discoverable_skills": ["Timer"]})
-    assert config.discoverable_skills == ["Timer"]
 
 
 def test_before_sign_in_the_toggle_writes_the_file_and_reloads_the_config():

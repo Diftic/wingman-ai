@@ -6,6 +6,7 @@ interfaces for STT, TTS, and LLM.
 """
 
 import json
+import re
 import time
 import asyncio
 import traceback
@@ -18,11 +19,14 @@ from typing import (
     Optional,
     TYPE_CHECKING,
 )
+import httpx
 from openai import APIConnectionError
 from openai.types.chat import ChatCompletion
 from api.interface import (
     BenchmarkResult,
     CommandConfig,
+    StarCitizenAction,
+    InputBinding,
     SettingsConfig,
     SkillConfig,
     SoundConfig,
@@ -30,6 +34,7 @@ from api.interface import (
     WingmanConfig,
     WingmanInitializationError,
 )
+from api.commands import ActionAnsweredCommand
 from api.enums import (
     CommandTag,
     ConversationProvider,
@@ -42,12 +47,15 @@ from api.enums import (
 )
 from providers.interfaces import LlmInterface, TtsInterface
 from services.audio.vocabulary_tools import VOCABULARY_TOOLS
+from services.hud_service import HudService
+from services.hud_tools import HUD_TOOLS, run_hud_tool
 from services.audio_player import AudioPlayer
 from services.benchmark import Benchmark
 from services.markdown import cleanup_text
 from services.secret_keeper import SecretKeeper
 from services import speech_text
 from services.printr import Printr
+from services.speech_priority import EVENT_WAIT_S, SpeechPriority, SpeechSlot, current_speech, must_yield
 from services.user_activity import user_activity
 from services.websocket_user import WebSocketUser
 from services.audio_library import AudioLibrary
@@ -62,7 +70,11 @@ from services.conversation_manager import ConversationManager
 from services.token_utils import count_tokens
 from services.conversation_condenser import ConversationCondenser
 from services.context_builder import ContextBuilder
-from services.command_executor import CommandExecutor
+from services.action_confirmation import Confirmation
+from services import action_speech
+from services.action_origin import player_action, questions_due
+from services.sc_telemetry.service import ScTelemetryService
+from services.command_executor import KEY_FALLBACK_NOTE, ActionFailure, CommandExecutor, KeyFallback
 from services.tool_executor import ToolExecutor
 from services.provider_factory import ProviderFactory
 from services.skill_registry import SkillRegistry
@@ -73,13 +85,22 @@ from services.wingman_mcp_manager import WingmanMcpManager
 from services.wingman_skill_manager import WingmanSkillManager, _get_skill_folder_from_module
 from services.turn_metrics import TurnMetrics
 from services.filler_response import FillerLine, FillerResponder
-from services.jev_gate import JevGate
+from services.decision_gate import DecisionGate
 from skills.skill_base import Skill
 
 if TYPE_CHECKING:
     from services.tower import Tower
 
 printr = Printr()
+
+# A tag like <｜tool_call｜> or <#INVALID#>. Asked for words with tool_choice
+# "none", some models still call a tool and write the call out in their own
+# tokens. "3 < 5" and "<10%, >80%" are no tag: a space or a digit after "<".
+TOOL_MARKUP = re.compile(r"<[^\s<>\d][^<>\n]{0,80}>")
+# Tags a spoken answer may have, the prompt asks for them: pauses
+# (<break time="400ms" />), spelled-out codes (<verbatim>3B</verbatim>) and
+# <sigh> for [sigh]. A closing tag other than </verbatim> is none of them.
+SPEECH_MARKUP = re.compile(r"<(?:(?i:break\b[^<>]*|/?verbatim\s*)|[a-z]+)>")
 
 
 def tool_names(tool_calls) -> list[str]:
@@ -91,6 +112,32 @@ def tool_names(tool_calls) -> list[str]:
         if name:
             names.append(name)
     return names
+
+
+_duplicate_tools_reported: set[str] = set()
+
+
+def unique_tools(tools: list[dict]) -> list[dict]:
+    """One definition per function name. Two skills can register the same names (a bundled
+    skill and an old custom copy of it); providers reject a request that lists a name twice.
+    Calls are routed by name to one skill anyway."""
+    seen = set()
+    unique = []
+    for tool in tools:
+        name = (tool.get("function") or {}).get("name") if isinstance(tool, dict) else None
+        if name in seen:
+            if name not in _duplicate_tools_reported:
+                _duplicate_tools_reported.add(name)
+                printr.print(
+                    f"Tool '{name}' is provided twice (e.g. by a skill and a copy of it), using one.",
+                    color=LogType.WARNING,
+                    server_only=True,
+                )
+            continue
+        if name:
+            seen.add(name)
+        unique.append(tool)
+    return unique
 
 
 class Wingman:
@@ -154,6 +201,11 @@ class Wingman:
         self.tool_executor = ToolExecutor(
             config, settings, name, budget_fn=lambda: self.context_budget
         )
+        # The shared HUD: the conversation in the chat container, info panel tools
+        self.conversation.message_listeners.append(self._show_on_hud)
+        self.tool_executor.hud_tool_runner = (
+            lambda function_name, args: run_hud_tool(self, function_name, args)
+        )
         self.command_executor = CommandExecutor(
             config=config,
             audio_library=audio_library,
@@ -161,6 +213,8 @@ class Wingman:
             on_reset_history=self.reset_conversation_history,
             on_add_forced_commands=self.conversation.add_forced_assistant_command_calls,
             on_execute_skill_action=self.execute_skill_command_action,
+            propose=self.propose_action,
+            on_refused=lambda label, status: action_speech.refused(self, label, status),
         )
 
         # --- Metrics service ---
@@ -212,6 +266,10 @@ class Wingman:
         # Set by unload(): a turn still running when the Wingman is switched
         # off neither speaks nor writes to memory.
         self._unloaded = False
+        self._confirmation = Confirmation()
+        self._notes: list[str] = []
+        self._questions: dict[str, str] = {}
+        """Notes about the Wingman's own questions for the model, added before the next user message."""
 
         # --- Image generation (lazy) ---
         self._image_subscription = None
@@ -230,8 +288,8 @@ class Wingman:
         # --- Conversation state ---
         self.last_gpt_call = None
 
-        # --- System One decisions (settings.system_one.enabled) ---
-        self.jev = JevGate(wingman_name=name, settings=settings)
+        # --- System One decisions (settings.decision_model.enabled) ---
+        self.decision_gate = DecisionGate(wingman_name=name, settings=settings)
 
     # ──────────────────────────────── Backward-compat properties ──────────────── #
 
@@ -254,16 +312,8 @@ class Wingman:
 
     # ──────────────────────────────── Record keys ─────────────────────────────── #
 
-    def get_record_key(self) -> str | int:
-        return self.config.record_key_codes or self.config.record_key
-
-    def get_record_mouse_button(self) -> str:
-        return self.config.record_mouse_button
-
-    def get_record_joystick_button(self) -> str:
-        if not self.config.record_joystick_button:
-            return None
-        return f"{self.config.record_joystick_button.guid}{self.config.record_joystick_button.button}"
+    def get_record_bindings(self) -> list[InputBinding]:
+        return self.config.record_bindings
 
     # ──────────────────────────────── Secrets ──────────────────────────────────── #
 
@@ -325,6 +375,18 @@ class Wingman:
             )
             self.tts = await factory.create_tts(errors)
             self.llm = await factory.create_llm(errors)
+        except httpx.InvalidURL as e:
+            # An endpoint the user typed in, like "localhost:1234:1234". Theirs
+            # to correct in the settings, so a warning and not an error report.
+            message = f"Invalid server address in the provider settings: {e}."
+            errors.append(
+                WingmanInitializationError(
+                    wingman_name=self.name,
+                    message=message,
+                    error_type=WingmanInitializationErrorType.INVALID_CONFIG,
+                )
+            )
+            printr.print(message, color=LogType.WARNING, server_only=True)
         except Exception as e:
             errors.append(
                 WingmanInitializationError(
@@ -346,6 +408,9 @@ class Wingman:
 
     async def unload(self):
         self._unloaded = True
+        # A filler line not out yet stays unsaid.
+        if getattr(self, "_turn_filler", None) is not None:
+            self._stop_turn_filler(learn=False)
         # Wait for any background memory extraction tasks to finish. A task
         # of another loop cannot be awaited here; work handed to the main
         # loop from a turn's loop is a concurrent future and can.
@@ -526,26 +591,179 @@ class Wingman:
 
     # ──────────────────────────── The main processing loop ──────────────────────── #
 
+    async def propose_action(self, action, question: str = "", origin: str = "", requested: bool = False) -> bool:
+        """Offer a specific action. A newer event can never displace a spoken question; what the player asked for
+        (`requested`) can.
+
+        The answer window opens only once the question has been said to the end. When it could not be said (no
+        voice, volume 0, the speakers stayed busy), only the button in the chat answers it."""
+        from wingmen.facade import SkillHud
+
+        if isinstance(action, str):
+            action = self.command_executor.get_command(action)
+        if self._unloaded or not isinstance(action, (CommandConfig, StarCitizenAction)):
+            return False
+        proposal = self._confirmation.reserve(question or "", action, ScTelemetryService().target(), origin, requested)
+        if not proposal:
+            return False
+        try:
+            if not question:
+                label = action.name if isinstance(action, CommandConfig) else action.action_name.replace("_", " ")
+                description = action.description if isinstance(action, CommandConfig) else ""
+                question = await action_speech.question(self, label, description or "", requested)
+            spoken = await self.play_to_user(question, priority=SpeechPriority.EVENT)
+            if spoken:
+                spoken = await self._until_said()
+            seconds = self.settings.sc_telemetry.confirmation_seconds
+            if not self._confirmation.open(proposal, seconds, voice=spoken):
+                return False
+            await printr.print_async(
+                question, color=LogType.POSITIVE, source=LogSource.WINGMAN,
+                source_name=self.name, wingman_name=self.name, skill_name=origin,
+                additional_data={"confirmation": {"id": proposal.id, "wingman": self.name,
+                    "expires": int((time.time() + seconds) * 1000)}},
+            )
+            await SkillHud(self).show_message(self.name, question, duration=seconds)
+            self._questions = {proposal.id: question}
+            return True
+        except BaseException:
+            self._confirmation.cancel(proposal)
+            raise
+
+    async def _ask_about(self, commands: list[CommandConfig]) -> None:
+        """The questions of the player's turn that just ended (CommandConfig.confirm). One is asked; further commands
+        do not run, and the player sees which."""
+        waiting = list({command.name: command for command in commands}.values())
+        if waiting and await self.propose_action(waiting[0], requested=True):
+            waiting = waiting[1:]
+        for command in waiting:
+            self._notes.append(f'"{command.name}" did not run: the player could not be asked about it.')
+            await printr.print_async(f"{command.name}: ✗", color=LogType.INFO, source=LogSource.WINGMAN,
+                                     source_name=self.name, wingman_name=self.name)
+
+    async def _until_said(self) -> bool:
+        """Wait until the speakers are quiet again. False when they never were within the wait: the question may
+        still be playing, so speech cannot be taken as an answer to it."""
+        deadline = time.monotonic() + EVENT_WAIT_S
+        while self.audio_player.is_playing:
+            if self._unloaded or time.monotonic() > deadline:
+                return False
+            await asyncio.sleep(0.05)
+        return True
+
+    @property
+    def awaiting_answer(self) -> bool:
+        """A spoken yes or no would answer this Wingman's open question right now."""
+        return self._confirmation.listening
+
+    def claim_answer(self, **answer):
+        """Take the open proposal if this input answers it, under the proposal's lock. None when it does not."""
+        if self._unloaded:
+            return None
+        return self._confirmation.consume(ScTelemetryService().target(), name=self.name, **answer)
+
+    async def answer_action(self, **answer) -> bool:
+        """Answer the open proposal with what the player said. True when the input was used up by it."""
+        claimed = self.claim_answer(**answer)
+        if not claimed:
+            return False
+        return await self.finish_answer(claimed)
+
+    async def finish_answer(self, claimed) -> bool:
+        """Run or drop a claimed proposal, tell the player, and leave a note for the model. True when the input
+        was used up by the proposal; False when it is a new request to process normally."""
+        from services.action_confirmation import EARLY, LATE, STALE, UNCLEAR
+
+        proposal, outcome = claimed
+        label = proposal.action.name if isinstance(proposal.action, CommandConfig) else proposal.action.action_name
+        asked = self._questions.pop(proposal.id, None) or proposal.question or label
+        if outcome == EARLY:
+            return True
+        if printr._connection_manager:
+            await printr._connection_manager.broadcast(ActionAnsweredCommand(proposal_id=proposal.id))
+        if outcome == UNCLEAR:
+            self._notes.append(f'You had asked: "{asked}" The player answered something else, so it did not run.')
+            return False
+        if outcome in (LATE, STALE):
+            line = await action_speech.refused(self, label, outcome)
+            self._notes.append(f'You had asked: "{asked}" The answer came too late or the situation changed, so it did not run.')
+            await printr.print_async(line, color=LogType.POSITIVE, source=LogSource.WINGMAN,
+                                     source_name=self.name, wingman_name=self.name)
+            await self.play_to_user(line)
+            return True
+        if not outcome:
+            self._notes.append(f'You had asked: "{asked}" The player said no, so it did not run.')
+            await printr.print_async(f"{label}: ✗", color=LogType.INFO, source=LogSource.WINGMAN,
+                                     source_name=self.name, wingman_name=self.name)
+            return True
+        line = ""
+        with player_action(confirmed=True):
+            if isinstance(proposal.action, CommandConfig):
+                spoken, status = await self.command_executor.execute_command(proposal.action)
+                failed = isinstance(status, ActionFailure)
+                silent = spoken == "."  # The command's "no response"
+                line = "" if silent else spoken or ""
+                result = str(status) if failed else "it ran"
+                if failed and not line:
+                    line = await action_speech.refused(self, label, reason=status.reason or "something went wrong")
+                elif not line and not silent:
+                    note = KEY_FALLBACK_NOTE if isinstance(status, KeyFallback) else ""
+                    line = await action_speech.done(self, label, note)
+            else:
+                status = await ScTelemetryService().trigger(proposal.action.action_name, proposal.action.hold_ms)
+                failed = status != "OK"
+                if failed:
+                    line = await action_speech.refused(self, label, status)
+                else:
+                    line = await action_speech.done(self, label)
+                result = action_speech.reason_for(status) if failed else "it ran"
+        self._notes.append(f'You had asked: "{asked}" The player said yes; {result}.')
+        await printr.print_async(line or f"{label}: {'✗' if failed else '✓'}", color=LogType.POSITIVE,
+                                 source=LogSource.WINGMAN, source_name=self.name, wingman_name=self.name)
+        if line:
+            await self.play_to_user(line)
+        return True
+
+    def _flush_notes(self) -> None:
+        """What happened to the Wingman's own questions goes into the history right before the next user message,
+        as notes: the model then knows what it asked and what ran."""
+        from services.conversation_manager import NOTE_PREFIX
+
+        if not self._confirmation.waiting:
+            for asked in self._questions.values():
+                self._notes.append(f'You had asked: "{asked}" There was no answer, so it did not run.')
+            self._questions = {}
+        while self._notes:
+            self.conversation.messages.append({"role": "user", "content": f"{NOTE_PREFIX}{self._notes.pop(0)}]"})
+
     async def process(
         self,
         transcript: str,
         images: list[tuple[str, str]] = None,
         transcription_benchmark: BenchmarkResult | None = None,
+        heard_at: float | None = None,
     ):
         """Answer what the user said. While this runs the user counts as busy
         (services/user_activity.py): nothing a wingman says on its own may
         land between the question and the answer."""
+        if self._unloaded:
+            # Its config was switched away from while the words were on
+            # their way here.
+            return
         user_activity.turn_started()
         try:
-            await self._process(transcript, images, transcription_benchmark)
+            with player_action(asks=True) as turn:
+                await self._process(transcript, images, transcription_benchmark, heard_at)
         finally:
             user_activity.turn_finished()
+        await self._ask_about(turn.questions)
 
     async def _process(
         self,
         transcript: str,
         images: list[tuple[str, str]] = None,
         transcription_benchmark: BenchmarkResult | None = None,
+        heard_at: float | None = None,
     ):
         """Answer what the user said.
 
@@ -570,6 +788,9 @@ class Wingman:
                     additional_data=additional_data,
                 )
 
+                if await self.answer_action(answer=transcript, voice=heard_at is not None, heard_at=heard_at):
+                    return
+                self._flush_notes()
                 benchmark_llm = Benchmark(label="Command/AI Processing")
                 answered = False
                 try:
@@ -591,10 +812,15 @@ class Wingman:
                 # that end early on a command. Skills add their own decisions
                 # to the same list on the way, so this is the whole layer.
                 self.metrics.add_system_one_snapshot(
-                    benchmark_llm, self.jev.take_decisions()
+                    benchmark_llm, self.decision_gate.take_decisions()
                 )
 
                 actual_response = instant_response or process_result
+
+                if self._unloaded:
+                    # The config was switched while the model answered: the
+                    # answer belongs to a wingman the user left.
+                    return
 
                 if actual_response:
                     await printr.print_async(
@@ -641,6 +867,9 @@ class Wingman:
                 instant_response = None
             return instant_response, instant_response, None, True
         benchmark.finish_snapshot()
+        if questions_due():
+            # The question is what the Wingman says in this turn (_ask_about).
+            return None, None, None, True
 
         # The same shape as instant activation above, one step less exact: the
         # phrase list matches words, this matches meaning. A command with a
@@ -651,12 +880,14 @@ class Wingman:
         # No snapshot around this: the gate times every decision it takes,
         # including the ones skills make later in the turn, and they are added
         # together at the end.
-        if self.jev.active and not instant_command_executed:
-            jev_executed, jev_response = await self._ask_jev_about_the_turn(transcript)
-            if jev_response:
-                await self.conversation.add_assistant_message(jev_response)
-                return jev_response, jev_response, None, True
-            instant_command_executed = instant_command_executed or jev_executed
+        if self.decision_gate.active and not instant_command_executed:
+            decided_executed, decided_response = await self._ask_decision_model_about_the_turn(transcript)
+            if decided_response:
+                await self.conversation.add_assistant_message(decided_response)
+                return decided_response, decided_response, None, True
+            if questions_due():
+                return None, None, None, True
+            instant_command_executed = instant_command_executed or decided_executed
 
         llm_processing_time_ms = 0.0
         tool_execution_time_ms = 0.0
@@ -709,9 +940,11 @@ class Wingman:
                 self._turn_filler = await self._start_filler(transcript, tool_calls)
 
             tool_start = time.perf_counter()
+            already_due = questions_due()
             instant_response, skill, iteration_timings = await self._handle_tool_calls(
                 tool_calls
             )
+            only_asks = questions_due() - already_due == len(tool_calls)
             tool_execution_time_ms += (time.perf_counter() - tool_start) * 1000
             tool_timings.extend(iteration_timings)
 
@@ -728,7 +961,7 @@ class Wingman:
                 )
                 return None, instant_response, None, interrupt
 
-            if is_summarize_needed:
+            if is_summarize_needed and not only_asks:
                 llm_start = time.perf_counter()
                 completion = await self._llm_call(True)
                 llm_processing_time_ms += (time.perf_counter() - llm_start) * 1000
@@ -758,7 +991,7 @@ class Wingman:
                 )
                 if tool_calls:
                     interrupt = False
-            elif is_waiting_response_needed:
+            elif is_waiting_response_needed or only_asks:
                 self.metrics.add_benchmark_snapshot(
                     benchmark, "LLM Processing", llm_processing_time_ms
                 )
@@ -821,6 +1054,18 @@ class Wingman:
                 source_name=self.name,
             )
             printr.print(traceback.format_exc(), color=LogType.ERROR, server_only=True)
+            return None
+
+        # Some providers answer without a single choice (a filtered or
+        # aborted response). Every caller reads choices[0].
+        if completion is not None and not getattr(completion, "choices", None):
+            provider = self.config.features.conversation_provider.value
+            await printr.print_async(
+                f"{provider} sent an empty answer. Please try again.",
+                color=LogType.WARNING,
+                source=LogSource.WINGMAN,
+                source_name=self.name,
+            )
             return None
 
         return completion
@@ -961,6 +1206,16 @@ class Wingman:
 
         if not allow_tool_calls:
             response_message.tool_calls = None
+            # A tool call written out as text is no answer. Spoken, it is
+            # noise; kept in the history, the next answer copies it.
+            if TOOL_MARKUP.search(SPEECH_MARKUP.sub("", response_message.content)):
+                printr.print(
+                    f"{self.name}: dropped an answer that was a tool call written as text: "
+                    f"{response_message.content[:200]!r}",
+                    color=LogType.WARNING,
+                    server_only=True,
+                )
+                response_message.content = ""
 
         if response_message.tool_calls:
             response_message.tool_calls = await self.tool_executor.fix_tool_calls(
@@ -1046,6 +1301,8 @@ class Wingman:
     def _speak_filler(self, line: str) -> None:
         """Runs on the filler's thread: speech gets its own thread, the message
         is handed to the main loop by ``printr.print``."""
+        if self._unloaded:
+            return
         self.threaded_execution(self.play_to_user, line, False)
         printr.print(
             line,
@@ -1055,16 +1312,16 @@ class Wingman:
             wingman_name=self.name,
         )
 
-    async def _ask_jev_about_the_turn(self, transcript: str) -> tuple[bool, str | None]:
+    async def _ask_decision_model_about_the_turn(self, transcript: str) -> tuple[bool, str | None]:
         """Ask which command the request means, and run it if the answer holds."""
-        name = await self.jev.pick_command(
+        name = await self.decision_gate.pick_command(
             transcript, self.command_executor.eligible_commands()
         )
         if not name:
             return False, None
-        return await self._run_jev_command(name)
+        return await self._run_decided_command(name)
 
-    async def _run_jev_command(self, name: str) -> tuple[bool, str | None]:
+    async def _run_decided_command(self, name: str) -> tuple[bool, str | None]:
         """Run the command the System One model picked.
 
         Returns ``(executed, spoken_response)``. ``executed`` without a
@@ -1084,7 +1341,9 @@ class Wingman:
         instant_response, _function_response = await self.command_executor.execute_command(
             command, is_instant=True
         )
-        await self.conversation.add_forced_assistant_command_calls([command])
+        if not isinstance(_function_response, ActionFailure):
+            result = {command.name: _function_response} if isinstance(_function_response, KeyFallback) else None
+            await self.conversation.add_forced_assistant_command_calls([command], result)
         return True, instant_response or None
 
     async def execute_command_by_function_call(
@@ -1222,9 +1481,17 @@ class Wingman:
         text: str,
         no_interrupt: bool = False,
         sound_config: Optional[SoundConfig] = None,
-    ):
+        priority: SpeechPriority = SpeechPriority.ANSWER,
+    ) -> bool:
+        """Say ``text``. True when it went to the speakers.
+
+        ``priority`` (services/speech_priority) decides who may talk over
+        whom. An EVENT waits for the user and for a playback at least as
+        important, also when that one started during synthesis, and is said
+        after it, up to EVENT_WAIT_S. A BACKGROUND line in that situation, or
+        one that would have to wait before synthesis, is not said at all."""
         if self._unloaded:
-            return
+            return False
         if sound_config:
             printr.print(
                 "Using custom sound config for playback", LogType.INFO, server_only=True
@@ -1236,11 +1503,10 @@ class Wingman:
             text, self.settings.spoken_language
         )
 
-        if no_interrupt and self.audio_player.is_playing:
-            while self.audio_player.is_playing:
-                await asyncio.sleep(0.1)
-            if self._unloaded:
-                return
+        deadline = time.monotonic() + EVENT_WAIT_S
+        if no_interrupt or priority != SpeechPriority.ANSWER:
+            if not await self._wait_for_turn(priority, deadline):
+                return False
 
         changed_text = text
         for skill in self.skills:
@@ -1276,7 +1542,7 @@ class Wingman:
                 LogType.WARNING,
                 server_only=True,
             )
-            return
+            return False
 
         if "{SKIP-TTS}" in text:
             printr.print(
@@ -1284,7 +1550,7 @@ class Wingman:
                 LogType.WARNING,
                 server_only=True,
             )
-            return
+            return False
 
         if not self.tts:
             printr.print(
@@ -1292,20 +1558,60 @@ class Wingman:
                 LogType.WARNING,
                 server_only=True,
             )
-            return
+            return False
 
+        slot = SpeechSlot(priority)
+        token = current_speech.set(slot)
         try:
-            await self.tts.play_audio(
-                text=text,
-                sound_config=sound_config,
-                audio_player=self.audio_player,
-                wingman_name=self.name,
-            )
+            while True:
+                slot.yielded = False
+                await self.tts.play_audio(
+                    text=text,
+                    sound_config=sound_config,
+                    audio_player=self.audio_player,
+                    wingman_name=self.name,
+                )
+                if not slot.yielded:
+                    return True
+                # Something more important came first while this was
+                # synthesized. An event is said after it; radio is dropped.
+                if priority != SpeechPriority.EVENT:
+                    return False
+                if not await self._wait_for_turn(priority, deadline):
+                    return False
         except Exception as e:
             await printr.print_async(
                 f"Error during TTS playback: {str(e)}", color=LogType.ERROR
             )
             printr.print(traceback.format_exc(), color=LogType.ERROR, server_only=True)
+            return False
+        finally:
+            current_speech.reset(token)
+
+    async def _wait_for_turn(self, priority: SpeechPriority, deadline: float) -> bool:
+        """Wait until a line of ``priority`` may start (see must_yield). An
+        answer waits only for another answer, the filler line before it.
+        False when the wingman was unloaded, the deadline passed, or a
+        BACKGROUND line would have to wait: it is said now or not at all."""
+        player = self.audio_player
+        while True:
+            if self._unloaded:
+                return False
+            if priority == SpeechPriority.ANSWER:
+                waiting = player.is_playing and player.playing_priority <= priority
+            else:
+                waiting = must_yield(
+                    priority, player.is_playing, player.playing_priority, user_activity.busy
+                )
+            if not waiting:
+                return True
+            # Background is said now or not at all. Waited for, it would come
+            # long after the moment it was about (chat read out after the answer).
+            if priority == SpeechPriority.BACKGROUND:
+                return False
+            if priority != SpeechPriority.ANSWER and time.monotonic() > deadline:
+                return False
+            await asyncio.sleep(0.1)
 
     # ───────────────── Image generation ───────────────── #
 
@@ -1364,7 +1670,13 @@ class Wingman:
         if self.settings_service:
             tools.extend(VOCABULARY_TOOLS)
 
-        return tools
+        if self.config.hud.info and HudService().available:
+            tools.extend(HUD_TOOLS)
+
+        return unique_tools(tools)
+
+    async def _show_on_hud(self, role: str, content, tool_calls) -> None:
+        await HudService().on_conversation_message(self, role, content, tool_calls)
 
     # ───────────────── Backward-compat delegation ────────────── #
 
@@ -1373,8 +1685,14 @@ class Wingman:
         return self.command_executor.get_command(command_name)
 
     async def execute_action(self, command: CommandConfig):
-        """Backward-compat: delegate to command_executor."""
-        await self.command_executor.execute_action(command)
+        """Backward-compat: delegate to command_executor. Like before 3.3, it never raises: a command refused by the
+        action guard (no player input behind it, services/action_origin.py) is logged and skipped."""
+        from services.command_executor import ActionRejected
+
+        try:
+            await self.command_executor.execute_action(command)
+        except ActionRejected as error:
+            await printr.print_async(f"{command.name}: {error}", color=LogType.WARNING)
 
     # ───────────────── Threading ─────────────────────────────── #
 
@@ -1497,7 +1815,7 @@ class Wingman:
             self.tool_executor._settings = settings
             self.mcp_manager.settings = settings
             self.skill_manager.settings = settings
-            self.jev.update_settings(settings)
+            self.decision_gate.update_settings(settings)
 
             for skill in self.skills:
                 skill.settings = settings

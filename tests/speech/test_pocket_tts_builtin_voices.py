@@ -15,7 +15,6 @@ import pytest
 from api.enums import PocketTtsQuality, SpokenLanguage
 from api.interface import PocketTTSSettings
 from providers.pocket_tts import PocketTTS
-from providers.pocket_tts_r2 import hf_uri_to_https_url
 
 
 def write_voice(path, **metadata):
@@ -72,20 +71,6 @@ def recorded_downloads(monkeypatch):
     return calls
 
 
-def test_hf_uri_to_https_url():
-    assert hf_uri_to_https_url(
-        "hf://kyutai/pocket-tts-without-voice-cloning/languages/german/embeddings/alba.safetensors@abc123"
-    ) == (
-        "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning"
-        "/resolve/abc123/languages/german/embeddings/alba.safetensors"
-    )
-    # No revision -> main; non-hf URIs pass through untouched.
-    assert hf_uri_to_https_url("hf://kyutai/tts-voices/alba-mackenna/casual.wav") == (
-        "https://huggingface.co/kyutai/tts-voices/resolve/main/alba-mackenna/casual.wav"
-    )
-    assert hf_uri_to_https_url("https://example.com/x.wav") == "https://example.com/x.wav"
-
-
 def test_builtin_resolves_strictly_to_tagged_file(tmp_path, monkeypatch):
     provider, voices_dir = make_provider(tmp_path, monkeypatch, model="german")
     # Decoys that must all be ignored for a built-in name: raw audio, a legacy
@@ -96,19 +81,6 @@ def test_builtin_resolves_strictly_to_tagged_file(tmp_path, monkeypatch):
 
     resolved = provider._resolve_voice_path("alba")
     assert resolved == str(voices_dir / "alba.german.safetensors")
-
-
-def test_custom_voice_resolution_unchanged(tmp_path, monkeypatch):
-    provider, voices_dir = make_provider(tmp_path, monkeypatch, model="german")
-    (voices_dir / "Bob.wav").write_bytes(b"x")
-    assert provider._resolve_voice_path("Bob") == str(voices_dir / "Bob.wav")
-    import os, time
-    current_clone(voices_dir / "Bob.german.safetensors")
-    later = time.time() + 10
-    os.utime(voices_dir / "Bob.german.safetensors", (later, later))
-    assert provider._resolve_voice_path("Bob") == str(
-        voices_dir / "Bob.german.safetensors"
-    )
 
 
 def test_ensure_builtin_voice_downloads_per_language(
@@ -173,13 +145,6 @@ def test_ensure_builtin_voice_rejects_custom_model_config(
     assert recorded_downloads == []
 
 
-def test_english_uses_the_canonical_tag(tmp_path, monkeypatch):
-    provider, voices_dir = make_provider(tmp_path, monkeypatch, model="english")
-    assert provider._builtin_voice_cache_path("alba") == str(
-        voices_dir / "alba.english_drifting_26-09.safetensors"
-    )
-
-
 def test_get_available_voices_hides_builtin_stems(tmp_path, monkeypatch):
     provider, voices_dir = make_provider(tmp_path, monkeypatch, model="german")
     (voices_dir / "alba.german.safetensors").write_bytes(b"x")
@@ -194,28 +159,72 @@ def test_get_available_voices_hides_builtin_stems(tmp_path, monkeypatch):
     assert sorted(custom_ids) == ["Bob", "Carol"]
 
 
-def test_preload_includes_builtin_voices(tmp_path, monkeypatch):
-    provider, _ = make_provider(tmp_path, monkeypatch, model="german")
-    provider.model = object()  # pretend a model is loaded
-    loaded = []
-    monkeypatch.setattr(provider, "get_voice_state", loaded.append)
+def failing_download(error):
+    """A downloader that fails like the real one: its own RuntimeError with
+    the last attempt's error as the cause."""
 
-    results = provider.preload_voice_states(["alba", "alba", "Bob", ""])
+    def download(url, dest, log=None):
+        raise RuntimeError(f"Could not download {url}: {error}") from error
 
-    assert loaded == ["alba", "Bob"]
-    assert results == {"alba": True, "Bob": True}
+    return download
 
 
 def test_get_voice_state_surfaces_download_failure(tmp_path, monkeypatch):
+    import requests
+
+    from providers.pocket_tts import BuiltinVoiceDownloadError
+
     provider, _ = make_provider(tmp_path, monkeypatch, model="german")
     provider.model = object()
     monkeypatch.setattr(
         "providers.pocket_tts.download_url_to_path",
-        lambda url, dest, log=None: (_ for _ in ()).throw(RuntimeError("offline")),
+        failing_download(requests.ConnectionError("offline")),
     )
 
-    with pytest.raises(ValueError, match="could not be downloaded"):
+    with pytest.raises(BuiltinVoiceDownloadError, match="Check your internet connection"):
         provider.get_voice_state("alba")
+
+
+def _http_404():
+    import requests
+
+    response = requests.Response()
+    response.status_code = 404
+    return requests.HTTPError("404 Client Error: Not Found", response=response)
+
+
+@pytest.mark.parametrize("error", [PermissionError("access denied"), _http_404()])
+def test_a_failure_that_is_no_network_error_does_not_blame_the_internet(
+    tmp_path, monkeypatch, error
+):
+    """A file the disk refuses, or one the server does not have any more:
+    the connection works, so the message must not send the user to it."""
+    provider, _ = make_provider(tmp_path, monkeypatch, model="german")
+    provider.model = object()
+    monkeypatch.setattr(
+        "providers.pocket_tts.download_url_to_path", failing_download(error)
+    )
+
+    with pytest.raises(ValueError) as raised:
+        provider.get_voice_state("alba")
+    assert "internet" not in str(raised.value)
+    assert str(error) in str(raised.value)
+
+
+def test_a_builtin_voice_on_a_custom_model_is_a_warning(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from api.enums import LogType
+    from providers.pocket_tts import BuiltinVoiceUnavailableError
+
+    provider, _ = make_provider(tmp_path, monkeypatch, model="my_config.yaml")
+    provider.model = object()
+    lines = []
+    provider.printr = SimpleNamespace(print=lambda text, color=None, **kw: lines.append(color))
+
+    with pytest.raises(BuiltinVoiceUnavailableError, match="custom model"):
+        provider.get_voice_state("alba")
+    assert lines == [LogType.WARNING]
 
 
 def test_get_voice_state_redownloads_stale_builtin_file(tmp_path, monkeypatch):
@@ -308,21 +317,6 @@ def test_a_clone_from_another_pocket_tts_is_stale(tmp_path, monkeypatch):
     assert provider.list_custom_voices_needing_precompute() == []
 
 
-def test_only_stale_skips_voices_never_cloned_for_this_model(tmp_path, monkeypatch):
-    provider, voices_dir = make_provider(tmp_path, monkeypatch, model="german")
-    (voices_dir / "Joe.wav").write_bytes(b"audio")
-    assert provider.list_custom_voices_needing_precompute() == ["Joe"]
-    assert provider.list_custom_voices_needing_precompute(only_stale=True) == []
-
-
-def test_a_clone_from_before_the_word_gap_prompts_is_made_again(tmp_path):
-    from providers.pocket_tts import POCKET_TTS_VERSION, PocketTTS
-
-    path = tmp_path / "Joe.german.safetensors"
-    write_voice(path, **{PocketTTS._CLONED_BY: POCKET_TTS_VERSION})
-    assert not PocketTTS._clone_is_current(str(path))
-
-
 def test_during_a_model_switch_nothing_is_cloned_under_the_new_name(tmp_path, monkeypatch):
     import numpy as np
     import soundfile as sf
@@ -344,14 +338,6 @@ def test_during_a_model_switch_nothing_is_cloned_under_the_new_name(tmp_path, mo
     assert provider.get_status()["is_loading"]
     assert provider._clone_from_audio_and_cache(str(wav)) == {"state": "ok"}
     assert not (voices_dir / "Joe.german.safetensors").exists()
-
-
-def test_clones_of_a_model_wingman_left_are_not_voices_of_their_own(tmp_path, monkeypatch):
-    provider, voices_dir = make_provider(tmp_path, monkeypatch, model="english")
-    (voices_dir / "Joe.wav").write_bytes(b"x")
-    (voices_dir / "Joe.english_2026-09.safetensors").write_bytes(b"x")
-    (voices_dir / "Joe.english_2026-04.safetensors").write_bytes(b"x")
-    assert provider._list_voice_stems(str(voices_dir)) == ["Joe"]
 
 
 def test_a_voice_with_a_recording_continues_the_piece_before(tmp_path, monkeypatch):

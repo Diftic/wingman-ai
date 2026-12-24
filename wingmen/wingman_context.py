@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from wingmen.facade import (
         SkillAi, SkillAudio, SkillCommands, SkillTools, SkillTts, SkillStt,
         SkillLocalAiView, SkillMemory, SkillConversation, SkillSecrets, SkillSkills,
-        SkillSettings, SkillSystemOne, SkillScGameLog, SkillStarCitizen, SkillUi, SkillHud, SpokenLanguageInfo,
+        SkillSettings, SkillSystemOne, SkillScGameLog, SkillScTelemetry, SkillStarCitizen, SkillUi, SkillHud, SpokenLanguageInfo,
     )
     from wingmen.wingman import Wingman
 
@@ -51,9 +51,10 @@ _REMOVED_MEMBERS = {
 class WingmanContext:
     """What skills see (`self.wingman`). Feature namespaces only — nothing raw."""
 
-    def __init__(self, wingman: "Wingman"):
+    def __init__(self, wingman: "Wingman", skill_name: Optional[str] = None):
         # Name-mangled: skills cannot reach the raw Wingman via ctx._wingman by accident.
         self.__wingman = wingman
+        self.__skill_name = skill_name
         self.__ai = None
         self.__local_ai = None
         self.__tts = None
@@ -65,7 +66,9 @@ class WingmanContext:
         self.__memory = None
         self.__system_one = None
         self.__sc_gamelog = None
+        self.__sc_telemetry = None
         self.__star_citizen = None
+        self.__screen = None
         self.__ui = None
         self.__hud = None
         self.__secrets = None
@@ -208,7 +211,7 @@ class WingmanContext:
             from wingmen.facade import SkillSystemOne
             # The wingman's own gate, so a skill obeys the same switch, the same
             # subscription and the same off-means-old-path rule as Core does.
-            self.__system_one = SkillSystemOne(self.__wingman.jev)
+            self.__system_one = SkillSystemOne(self.__wingman.decision_gate)
         return self.__system_one
 
     @property
@@ -224,7 +227,7 @@ class WingmanContext:
         """The HUD overlay; every call checks that the user has it on."""
         if self.__hud is None:
             from wingmen.facade import SkillHud
-            self.__hud = SkillHud(self.__wingman)
+            self.__hud = SkillHud(self.__wingman, self.__skill_name)
         return self.__hud
 
     @property
@@ -236,12 +239,28 @@ class WingmanContext:
         return self.__sc_gamelog
 
     @property
+    def sc_telemetry(self) -> "SkillScTelemetry":
+        """Star Citizen's own telemetry, read live by Core: ship and pilot state, events, subscriptions."""
+        if self.__sc_telemetry is None:
+            from wingmen.facade import SkillScTelemetry
+            self.__sc_telemetry = SkillScTelemetry()
+        return self.__sc_telemetry
+
+    @property
     def star_citizen(self) -> "SkillStarCitizen":
         """Where Star Citizen is installed, set once by the user for every skill."""
         if self.__star_citizen is None:
             from wingmen.facade import SkillStarCitizen
             self.__star_citizen = SkillStarCitizen(self.__wingman)
         return self.__star_citizen
+
+    @property
+    def screen(self) -> "SkillScreen":
+        """Screenshots on every OS, Wayland included."""
+        if self.__screen is None:
+            from wingmen.facade import SkillScreen
+            self.__screen = SkillScreen()
+        return self.__screen
 
     @property
     def secrets(self) -> "SkillSecrets":
@@ -258,6 +277,27 @@ class WingmanContext:
         return self.__skills
 
     # --- utility ---
+
+    def _release(self) -> None:
+        """Called by Core after the skill unloaded: drop what the facade holds
+        for it (the HUD groups it drew)."""
+        if self.__hud is not None:
+            self.__hud._release()
+
+    @staticmethod
+    def player_initiated() -> bool:
+        from services.action_origin import player_initiated
+        return player_initiated()
+
+    @staticmethod
+    def player_action(authorized: bool = True):
+        """Only for a deliberate external input such as a physical button."""
+        from services.action_origin import player_action
+        return player_action(authorized)
+
+    async def propose_action(self, command_or_action, question: str = "") -> bool:
+        """Offer a named command or StarCitizenAction for the player to confirm."""
+        return await self.__wingman.propose_action(command_or_action, question, self.__skill_name or "")
 
     def run_in_thread(self, function, *args):
         """Run a blocking callable off the event loop."""

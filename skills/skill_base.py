@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import re
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -113,6 +114,55 @@ def _python_type_to_json_schema(py_type: Any) -> dict:
     return {"type": "string"}
 
 
+_ARGS_HEADERS = ("Args", "Arguments", "Parameters")
+_SECTION_HEADER = re.compile(
+    r"(Args|Arguments|Parameters|Returns?|Raises|Yields?|Examples?|Notes?):"
+)
+_ARG_LINE = re.compile(r"\*{0,2}(\w+)\s*(?:\([^)]*\))?\s*:\s*(.*)")
+
+
+def _parse_docstring(doc: Optional[str]) -> tuple[str, dict[str, str]]:
+    """Split a Google-style docstring into its summary and the `Args:` descriptions.
+
+    A parameter's description may go on over more lines, indented deeper than
+    the parameter name. Every other section (Returns, Raises, ...) is dropped.
+    """
+    if not doc:
+        return "", {}
+    summary: list[str] = []
+    params: dict[str, list[str]] = {}
+    section = None
+    param_indent = None
+    current = None
+    for line in inspect.cleandoc(doc).splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        header = _SECTION_HEADER.fullmatch(stripped)
+        if header:
+            section = header.group(1)
+            param_indent = None
+            current = None
+            continue
+        if section is None:
+            summary.append(stripped)
+            continue
+        if section not in _ARGS_HEADERS:
+            continue
+        indent = len(line) - len(line.lstrip())
+        if param_indent is None:
+            param_indent = indent
+        match = _ARG_LINE.fullmatch(stripped)
+        if indent <= param_indent and match:
+            current = match.group(1)
+            params[current] = [match.group(2)] if match.group(2) else []
+        elif current:
+            params[current].append(stripped)
+    return " ".join(summary), {
+        name: " ".join(parts) for name, parts in params.items() if parts
+    }
+
+
 def _generate_tool_schema(
     func: Callable,
     name: Optional[str] = None,
@@ -133,11 +183,11 @@ def _generate_tool_schema(
         Tuple of (tool_name, tool_definition_dict)
     """
     tool_name = name or func.__name__
-    tool_description = description or func.__doc__ or f"Execute {tool_name}"
+    doc_summary, param_descriptions = _parse_docstring(func.__doc__)
+    tool_description = description or doc_summary or f"Execute {tool_name}"
 
-    # Clean up multiline docstrings
-    if tool_description:
-        tool_description = " ".join(tool_description.split())
+    # Clean up multiline descriptions
+    tool_description = " ".join(tool_description.split())
 
     # Get function signature and type hints
     sig = inspect.signature(func)
@@ -159,9 +209,9 @@ def _generate_tool_schema(
         param_type = hints.get(param_name, str)
         param_schema = _python_type_to_json_schema(param_type)
 
-        # Add description from default if it's annotated (future enhancement)
-        # For now, use parameter name as hint
-        param_schema["description"] = f"The {param_name.replace('_', ' ')}"
+        param_schema["description"] = param_descriptions.get(
+            param_name, f"The {param_name.replace('_', ' ')}"
+        )
 
         properties[param_name] = param_schema
 
@@ -212,9 +262,54 @@ class ToolDefinition:
         self.tool_name, self.tool_schema = _generate_tool_schema(
             func, name=self.name, description=self.description
         )
+        self._parameters = [
+            p
+            for name, p in inspect.signature(func).parameters.items()
+            if name not in ("self", "cls")
+        ]
+
+    def _argument_problem(self, parameters: dict[str, Any]) -> Optional[str]:
+        """
+        What is wrong with the model's arguments, in words it can act on.
+
+        A wrong name raised a TypeError that only said "ERROR DURING PROCESSING"
+        to the model and an error to Sentry: on 3.2.11 `open_folder` got
+        `folder_path`, the parameter name of `load_folder_contents`.
+        """
+        params = self._parameters
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+            return None
+        names = [p.name for p in params]
+        unknown = [name for name in parameters if name not in names]
+        missing = [
+            p.name
+            for p in params
+            if p.default is inspect.Parameter.empty
+            and p.kind is not inspect.Parameter.VAR_POSITIONAL
+            and p.name not in parameters
+        ]
+        if not unknown and not missing:
+            return None
+        expected = ", ".join(
+            p.name if p.default is inspect.Parameter.empty else f"{p.name} (optional)"
+            for p in params
+            if p.kind is not inspect.Parameter.VAR_POSITIONAL
+        )
+        problems = []
+        if unknown:
+            problems.append(f"unknown argument {', '.join(unknown)}")
+        if missing:
+            problems.append(f"missing argument {', '.join(missing)}")
+        return (
+            f"The call to '{self.tool_name}' was not made: {'; '.join(problems)}. "
+            f"It takes: {expected or 'no arguments'}. Call it again with these names."
+        )
 
     async def execute(self, parameters: dict[str, Any], skill_instance: "Skill") -> Any:
         """Execute the tool function with the given parameters."""
+        problem = self._argument_problem(parameters)
+        if problem:
+            return problem
         # Bind self if this is an instance method
         if self.is_async:
             return await self.func(skill_instance, **parameters)

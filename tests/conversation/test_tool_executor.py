@@ -75,6 +75,9 @@ class FakeSkillRegistry(NoMeta):
     def deactivate_skill(self, name):
         self.deactivated.append(name)
 
+    def active_skill_for_tool(self, name):
+        return None  # no two skills share a tool name here: tool_skills decides
+
 
 class FakeCapabilityRegistry(NoMeta):
     def __init__(self, response=("Activated.", True)):
@@ -287,6 +290,19 @@ def test_real_tool_calls_are_left_alone():
     assert with_args.function.name == "lights on"
 
 
+def test_arguments_cut_off_mid_string_are_left_for_the_call_to_report():
+    """A model that stops mid-answer leaves unterminated JSON. That used to end
+    the whole turn with a JSONDecodeError before any call ran."""
+    broken = tool_call("save_note", '{"text": "Buy fu')
+    after = tool_call("lights on", "{}")
+
+    fix([broken, after])
+
+    assert broken.function.name == "save_note"
+    assert broken.function.arguments == '{"text": "Buy fu'
+    assert after.function.name == "execute_command"
+
+
 # ── handle_tool_calls ──
 
 
@@ -412,3 +428,58 @@ def test_a_correction_that_was_not_stored_keeps_the_old_fact():
         persistent_memory_service=memory,
     )
     assert forgotten == []
+
+
+class FakeOpenMemory:
+    def __init__(self, stored_id=1, closes=None):
+        self.stored_id = stored_id
+        self.closes = closes
+        self.added = []
+        self.closed = []
+
+    async def add_memory(self, entry_type, content):
+        self.added.append((entry_type, content))
+        return self.stored_id
+
+    async def close_open(self, entry, outcome=""):
+        self.closed.append((entry, outcome))
+        if self.closes is None:
+            return None
+        return SimpleNamespace(content=outcome or entry)
+
+
+def test_track_stores_an_open_entry():
+    memory = FakeOpenMemory()
+    response, *_ = dispatch(
+        "memory_track", {"text": "Accepted a cargo mission to Lorville."},
+        persistent_memory_service=memory,
+    )
+    assert memory.added == [("open", "Accepted a cargo mission to Lorville.")]
+    assert "Accepted a cargo mission to Lorville." in response
+
+
+def test_track_without_the_memory_model_says_nothing_was_kept():
+    response, *_ = dispatch(
+        "memory_track", {"text": "Accepted a cargo mission to Lorville."},
+        persistent_memory_service=FakeOpenMemory(stored_id=None),
+    )
+    assert "nothing was stored" in response
+
+
+def test_close_reports_the_outcome():
+    memory = FakeOpenMemory(closes=True)
+    response, *_ = dispatch(
+        "memory_close",
+        {"entry": "cargo mission to Lorville", "outcome": "Delivered the cargo to Lorville."},
+        persistent_memory_service=memory,
+    )
+    assert memory.closed == [("cargo mission to Lorville", "Delivered the cargo to Lorville.")]
+    assert "Delivered the cargo to Lorville." in response
+
+
+def test_closing_nothing_open_says_so():
+    response, *_ = dispatch(
+        "memory_close", {"entry": "bounty on Kessler", "outcome": "Done."},
+        persistent_memory_service=FakeOpenMemory(),
+    )
+    assert "No open entry matches" in response

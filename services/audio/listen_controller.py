@@ -63,6 +63,20 @@ class ListenState(str, Enum):
 PLAYBACK_TAIL_S = 0.5
 
 
+class _AnyWingman:
+    """Holds the gate for the global push-to-talk key, where a wingman would.
+    The clip is a push-to-talk clip like any other; who answers is decided
+    from the transcript afterwards."""
+
+    name = ""
+
+    def __repr__(self) -> str:
+        return "ANY_WINGMAN"
+
+
+ANY_WINGMAN = _AnyWingman()
+
+
 class ListenController:
     def __init__(
         self,
@@ -255,6 +269,20 @@ class ListenController:
             self._on_utterance(utterance, wingman, playing)
         else:
             self._on_dropped(wingman)
+
+    def drop_hold(self) -> None:
+        """The wingman behind a held push-to-talk key is gone: its config was
+        unloaded. End the hold and send the clip nowhere."""
+        with self._lock:
+            if self.held_wingman is None:
+                return
+            self._gate.release()
+            self._take_heard_while_playing()
+            self.held_source = None
+            self.held_wingman = None
+            self._cancel_release()
+            self._cancel_hold_watch()
+            self._apply()
 
     def capture_start(self, source: str) -> bool:
         """Hold the gate for a caller that wants the clip back instead of having

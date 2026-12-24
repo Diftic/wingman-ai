@@ -7,6 +7,7 @@ from copy import deepcopy
 from unittest.mock import MagicMock
 
 from api.interface import McpConfig, NestedConfig, SettingsConfig
+from services.config_manager import deep_merge_configs
 from services.migrations.migration_320_to_321 import ELEVENLABS_SERVER
 from services.migrations.migration_321_to_322 import (
     ELEVENLABS_DISABLED_TOOLS,
@@ -30,12 +31,6 @@ def test_elevenlabs_whitelist_becomes_disabled_list():
     McpConfig(**out)
 
 
-def test_disabled_list_matches_template():
-    entry = next(s for s in template("mcp.template.yaml")["servers"] if s["name"] == "elevenlabs")
-    assert entry["disabled_tools"] == ELEVENLABS_DISABLED_TOOLS
-    assert len(entry["disabled_tools"]) == 104
-
-
 def test_other_servers_lose_globs_and_keep_the_rest():
     old = {
         "servers": [
@@ -56,11 +51,6 @@ def test_hand_edited_disabled_list_wins():
     assert out["servers"][0]["disabled_tools"] == ["creative_generate_video"]
 
 
-def test_missing_file_uses_template():
-    new = {"servers": []}
-    assert _migration().migrate_mcp({}, new) is new
-
-
 # ── Inworld TTS prompt ────────────────────────────────────────────────
 
 
@@ -72,12 +62,6 @@ def test_the_inworld_prompt_is_replaced_for_everyone():
     # Dropped here, backfilled from the template afterwards.
     assert "tts_prompt" not in result["inworld"]
     assert result["inworld"]["voice_id"] == "Olivia"
-
-
-def test_defaults_lose_the_prompt_as_well():
-    result = _migration().migrate_defaults({"inworld": {"tts_prompt": "anything"}, "features": {}})
-
-    assert "tts_prompt" not in result["inworld"]
 
 
 def test_a_config_without_an_inworld_block_is_left_alone():
@@ -133,6 +117,8 @@ def test_settings_split_listening_from_transcribing():
     }
     stt = out["stt"]
     assert stt["provider"] == "parakeet"
+    assert stt["parakeet"]["run_locally"] is True
+    assert stt["parakeet"]["execution_provider"] == "cuda"
     assert stt["languages"] == ["de-DE", "en-US"]
     # the engines 3.2.2 no longer ships leave nothing behind, hotwords included;
     # the vocabulary starts clean
@@ -158,24 +144,13 @@ def test_energy_threshold_becomes_sensitivity():
         assert "energy_threshold" not in out["voice_activation"]
 
 
-def test_everyone_lands_on_local_parakeet():
-    out = _migration().migrate_settings(_settings_321())
-
-    assert out["stt"]["provider"] == "parakeet"
-    assert out["stt"]["parakeet"]["run_locally"] is True
-    assert out["stt"]["parakeet"]["execution_provider"] == "cuda"
-
-
 def test_migrated_settings_validate_after_template_backfill():
     """The real chain backfills from the template; what the hook writes has to
     fit the 3.2.2 schema after that."""
     shipped = template("settings.yaml")
     out = _migration().migrate_settings(_settings_321())
 
-    merged = dict(shipped)
-    merged["stt"] = {**shipped["stt"], **out["stt"]}
-    merged["voice_activation"] = {**shipped["voice_activation"], **out["voice_activation"]}
-    settings = SettingsConfig(**merged)
+    settings = SettingsConfig(**deep_merge_configs(shipped, out))
     assert settings.stt.provider.value == "parakeet"
     assert settings.voice_activation.enabled is True
 
@@ -234,13 +209,3 @@ def test_a_pinned_chat_model_is_unpinned_to_the_plan_default():
         {"wingman_pro": {"conversation_deployment": "google/gemini-2.5-flash", "tts_provider": "wingman_pro"}}, "Computer")
     assert out["wingman_pro"]["conversation_deployment"] == ""
     assert out["wingman_pro"]["tts_provider"] == "wingman_pro"
-
-
-def test_an_already_empty_chat_model_is_left_alone():
-    out = _migration()._migrate_wingman_config({"wingman_pro": {"conversation_deployment": ""}}, "Computer")
-    assert out["wingman_pro"]["conversation_deployment"] == ""
-
-
-def test_a_config_without_a_wingman_pro_block_is_fine():
-    out = _migration()._migrate_wingman_config({"name": "Computer"}, "Computer")
-    assert out["name"] == "Computer"

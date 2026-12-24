@@ -11,6 +11,7 @@ import os
 import platform
 import signal
 import sys
+import threading
 import traceback
 from typing import Any, Literal, get_args, get_origin
 
@@ -18,6 +19,13 @@ from typing import Any, Literal, get_args, get_origin
 # On macOS, multiprocessing spawns child processes by re-invoking the binary
 # with -c flags. Without this, argparse sees those flags and crashes.
 multiprocessing.freeze_support()
+
+# The macOS HUD keeps its windows in a process of its own, started from this
+# binary (hud_server/platform/macos.py). It needs none of Core.
+if len(sys.argv) > 1 and sys.argv[1] == "--hud-host":
+    from hud_server.platform.macos_host import main as _hud_host
+
+    sys.exit(_hud_host())
 
 # Diagnostics: dump a Python + all-thread traceback to stderr if the process
 # dies on a native fault (SIGSEGV/SIGABRT/SIGBUS/SIGFPE) from a C extension
@@ -61,6 +69,16 @@ if getattr(sys, "frozen", False):
         else:
             os.environ.pop("LD_LIBRARY_PATH", None)
 
+    # The bundle names this script plain "main.py". To print a traceback,
+    # linecache then looks for a main.py along sys.path and finds a skill's
+    # main.py, so the source lines shown for Core's frames came from a skill.
+    # An entry without a modification time is never checked again: no source
+    # line under Core's frames, the line number stays.
+    import linecache
+
+    _entry_script = sys._getframe(0).f_code.co_filename
+    linecache.cache[_entry_script] = (0, None, [], _entry_script)
+
 # sounddevice loads PortAudio when it is imported. A Linux system without it
 # used to die on that import in wingman_core with a traceback the client never
 # showed; the user only saw "Backend startup timed out". Say what is missing.
@@ -82,6 +100,12 @@ if platform.system() == "Linux":
         )
         sys.exit(1)
 
+# Before the first event loop exists: every loop after this one survives a
+# socket read another thread cancelled (Windows, see services/event_loop.py).
+from services import event_loop
+
+event_loop.install()
+
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
@@ -98,6 +122,7 @@ from services.command_handler import CommandHandler
 from services.config_manager import ConfigManager, ConfigValidationError
 from services.connection_manager import ConnectionManager
 from services.esp32_handler import Esp32Handler
+from services import elevated_input
 from services import error_reporting
 from services.avatar_studio import variant_file
 from services.file import get_generated_images_dir
@@ -119,6 +144,7 @@ Printr.set_connection_manager(connection_manager)
 # Before the config is loaded, so a crash in the migration is reported too.
 # Sends nothing until the user has agreed in the client.
 error_reporting.init()
+printr.print(error_reporting.describe(), server_only=True, color=LogType.STARTUP)
 
 app_is_bundled = getattr(sys, "frozen", False)
 app_root_path = sys._MEIPASS if app_is_bundled else path.dirname(path.abspath(__file__))
@@ -176,6 +202,9 @@ def _error_report_tags() -> dict:
 error_reporting.set_tag_provider(_error_report_tags)
 
 keyboard.hook(core.on_key)
+# Commands also reach a game that runs as administrator (Windows), unless the
+# user turned it off. Off by default on production for now.
+elevated_input.apply(config_manager.settings_config.elevated_input)
 
 def custom_generate_unique_id(route: APIRoute):
     return f"{route.tags[0]}-{route.name}"
@@ -203,6 +232,18 @@ async def shutdown():
     keyboard.unhook_all()
 
 
+def exit_process(code: int):
+    """End the process now. os._exit skips the atexit handlers, so they run
+    here first: exit_handler and the ones that stop llama-server and unhook
+    keyboard and mouse. They get ten seconds; they must not keep the process
+    alive in turn."""
+    cleanup = threading.Thread(target=atexit._run_exitfuncs, daemon=True)
+    cleanup.start()
+    cleanup.join(timeout=10)
+    logging.shutdown()
+    os._exit(code)
+
+
 def exit_handler():
     printr.print(
         "atexit handler shutting down...", color=LogType.SYSTEM, server_only=True
@@ -220,6 +261,7 @@ async def lifespan(_app: FastAPI):
     # executed before the application starts
     # WebSocket sends from worker threads have to be routed back to this loop
     WebSocketUser.set_main_loop(asyncio.get_running_loop())
+    connection_manager.set_main_loop(asyncio.get_running_loop())
     error_reporting.watch_event_loop(asyncio.get_running_loop())
     modify_openapi()
 
@@ -329,6 +371,7 @@ app.add_middleware(
 app.include_router(core.router)
 app.include_router(core.config_service.router)
 app.include_router(core.settings_service.router)
+app.include_router(core.hud_service.router)
 app.include_router(core.voice_service.router)
 
 app.include_router(system_manager.router)
@@ -822,8 +865,11 @@ if __name__ == "__main__":
         asyncio.set_event_loop(loop)
 
     atexit.register(exit_handler)
+    stopping = False
 
     def signal_handler(sig, frame):
+        global stopping
+        stopping = True
         printr.print(
             "SIGINT/SIGTERM received! Initiating shutdown...",
             color=LogType.SYSTEM,
@@ -850,3 +896,13 @@ if __name__ == "__main__":
     except Exception as e:
         printr.print(f"Error starting application: {str(e)}", color=LogType.ERROR)
         printr.print(traceback.format_exc(), color=LogType.ERROR, server_only=True)
+        if not stopping:
+            # The loop is gone, but the threads of turns, skills and audio
+            # keep the process alive: Core would still run and answer nothing.
+            # End it so the client shows that Core stopped.
+            exit_process(1)
+
+    # Stopped by Ctrl+C or SIGTERM, or the loop ended. AnyIO's worker threads
+    # are no daemons and only end with the task that started them, which
+    # loop.stop() cuts short: Python would wait for them forever on exit.
+    exit_process(0)

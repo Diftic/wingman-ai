@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
+    from api.enums import SpeechPriority
     from wingmen.wingman import Wingman
 
 
@@ -262,8 +263,10 @@ def apply_voice_to_current_provider(config: Any, voice: Any) -> tuple[Any, str] 
         config.inworld.output_streaming = False
         return voice, "InWorld"
     if provider == TtsProvider.POCKET_TTS:
+        # Streaming stays as the user set it: both Pocket TTS paths play
+        # through the same stream, and without it every line is generated in
+        # full before the first word is heard.
         config.pocket_tts.voice = voice
-        config.pocket_tts.output_streaming = False
         return voice, "PocketTTS"
     if provider == TtsProvider.OPENAI_COMPATIBLE:
         config.openai_compatible_tts.voice = voice
@@ -275,6 +278,17 @@ def apply_voice_to_current_provider(config: Any, voice: Any) -> tuple[Any, str] 
 # Flat per-image token estimate — we must NOT count the raw base64 string (it would be
 # enormous and falsely trip the cap). Mirrors a high-detail image's real token cost.
 IMAGE_TOKEN_ESTIMATE = 1000
+
+
+def _message_dict(message: Any) -> dict:
+    """A history entry as a dict: dicts as they are, the model's message
+    objects (pydantic) dumped without their empty fields."""
+    if isinstance(message, dict):
+        return message
+    dump = getattr(message, "model_dump", None)
+    if callable(dump):
+        return dump(exclude_none=True)
+    return dict(vars(message))
 
 
 def _count_message_tokens(messages: list) -> int:
@@ -429,6 +443,15 @@ class SkillAi:
             return completion.choices[0].message.content or ""
         return ""
 
+    async def sees_images(self) -> bool:
+        """False when the main model is known not to take images, so a skill
+        can say so instead of sending a screenshot the provider refuses. True
+        for a model the metadata does not list: it may well see."""
+        from services.model_metadata import conversation_model_id, get_model_metadata_service
+
+        model_id = conversation_model_id(self._wingman.config)
+        return not await get_model_metadata_service().known_without_vision(model_id)
+
     async def converse(self, user_message: str) -> str:
         """Conversation-aware reply: uses the wingman's own system prompt + live history
         and is subject to the normal auto-condensation. Use generate() for off-topic
@@ -556,6 +579,16 @@ class SkillMemory:
     async def recall(self, query: str, **kw):
         return await self._la.recall_memory(query, **kw)
 
+    async def track(self, content: str):
+        """Keep something the user took on and has not finished (a mission, a
+        plan) on the Open list until it is closed. Returns the entry ID."""
+        from services.skill_local_ai import MemoryType
+
+        return await self._la.remember_fact(content, entry_type=MemoryType.OPEN)
+
+    async def close(self, entry: str, outcome: str = "") -> bool:
+        return await self._la.close_open(entry, outcome)
+
     async def context(self, query: str, max_tokens: int = 500) -> str:
         return await self._la.memory_context(query, max_tokens=max_tokens)
 
@@ -567,6 +600,22 @@ class SkillMemory:
 
     async def forget_by_id(self, entry_id: int) -> bool:
         return await self._la.forget_memory_by_id(entry_id)
+
+
+def _defined_in(cls: type) -> Optional[str]:
+    """The file a class was written in. A custom skill (and every skill in the
+    release) is loaded from its file without being registered as a module,
+    so inspect.getfile cannot find it: its own functions still know."""
+    import sys
+
+    module = sys.modules.get(cls.__module__)
+    if getattr(module, "__file__", None):
+        return module.__file__
+    for value in vars(cls).values():
+        code = getattr(getattr(value, "__func__", value), "__code__", None)
+        if code is not None:
+            return code.co_filename
+    return None
 
 
 class SkillTools:
@@ -630,12 +679,13 @@ class SkillTools:
         skill = (self._wingman.tool_skills or {}).get(name)
         if skill is None:
             return None
-        import inspect
         import os
 
         try:
-            skill_dir = os.path.dirname(inspect.getfile(skill.__class__))
-            logo_path = os.path.join(skill_dir, "logo.png")
+            skill_file = _defined_in(type(skill))
+            if not skill_file:
+                return None
+            logo_path = os.path.join(os.path.dirname(skill_file), "logo.png")
             return logo_path if os.path.exists(logo_path) else None
         except Exception:
             return None
@@ -656,6 +706,21 @@ class SkillTools:
                 "tools": [getattr(t, "prefixed_name", None) or getattr(t, "name", None) for t in tools],
             })
         return tuple(out)
+
+    async def call_server(self, server: str, tool: str, arguments: dict | None = None) -> str:
+        """Call a tool of one of the wingman's MCP servers in the background and return its answer.
+
+        Unlike `invoke`, nothing shows in the chat and nothing reaches the conversation, and the model need not have
+        activated the server. `server` and `tool` are the server's own names, without the `mcp_` prefix. Raises
+        FacadeError when the server is not connected or the user switched the tool off. What goes wrong in the call
+        comes back as text."""
+        mcp = self._wingman.mcp_registry
+        name = f"mcp_{server}_{tool}"
+        if not mcp or server not in mcp.get_connected_server_names():
+            raise FacadeError(f"The MCP server '{server}' is not connected.")
+        if not mcp.is_mcp_tool(name):
+            raise FacadeError(f"The MCP server '{server}' does not offer '{tool}', or the user switched it off.")
+        return await mcp.call_tool(name, arguments or {})
 
     async def invoke(self, name: str, arguments: dict | None = None) -> "ToolResult":
         result = await self._wingman.execute_command_by_function_call(name, arguments or {})
@@ -793,6 +858,13 @@ class SkillAudio:
         """True while the wingman is currently playing TTS/audio."""
         return bool(self._wingman.audio_player.is_playing)
 
+    def is_playing_at_least(self, priority: "SpeechPriority") -> bool:
+        """True while something at least as important as ``priority`` plays.
+        An event asks with EVENT: radio chatter playing does not count, the
+        event talks over it."""
+        player = self._wingman.audio_player
+        return bool(player.is_playing) and player.playing_priority <= priority
+
     async def play(self, audio_config: Any, *, volume: float = 1.0) -> None:
         """Start playback of a skill-owned audio file."""
         await self._wingman.audio_library.start_playback(audio_config, volume)
@@ -858,38 +930,21 @@ class SkillAudio:
         return await self._set_device("input", device)
 
     async def _set_device(self, kind: str, device) -> bool:
+        from services.settings_service import device_index
+
         settings_service = getattr(self._wingman, "settings_service", None)
         if settings_service is None:
             return False
         # set_audio_devices replaces both sides, so pass the other one on as it is.
         current = settings_service._get_audio_settings_indexed(write=False)
         devices = {"input": current.input, "output": current.output}
-        devices[kind] = _device_index(device, kind)
+        devices[kind] = device_index(device, kind)
         # Publishes 'audio_devices_changed', which re-routes playback — the same
         # path as the HTTP API.
         await settings_service.set_audio_devices(
             input_device=devices["input"], output_device=devices["output"]
         )
         return True
-
-
-def _device_index(device, kind: str) -> int | None:
-    """A sounddevice index for `device`: an index, None (system default) or the
-    AudioDeviceSettings (name + host API) the settings store. A device that is
-    gone resolves to None."""
-    if device is None or isinstance(device, int):
-        return device
-    import sounddevice as sd
-
-    channels = "max_input_channels" if kind == "input" else "max_output_channels"
-    for candidate in sd.query_devices():
-        if (
-            candidate[channels] > 0
-            and candidate["name"] == getattr(device, "name", None)
-            and candidate["hostapi"] == getattr(device, "hostapi", None)
-        ):
-            return candidate["index"]
-    return None
 
 
 class SkillTts:
@@ -986,14 +1041,23 @@ class SkillTts:
         Pocket TTS voice whose file is gone from the custom voices folder.
 
         Only Pocket TTS is checked: its voices are files the user can delete.
-        For other providers, and when the list can't be read, nothing counts
-        as missing.
+        A voice whose only clone was made for another model counts as missing
+        too: it is listed, but the loaded model cannot speak with it. For
+        other providers, and when the list can't be read, nothing counts as
+        missing.
         """
-        from api.enums import TtsProvider
+        from api.enums import TtsProvider, VoiceCloneState
 
         if self._wingman.config.features.tts_provider != TtsProvider.POCKET_TTS:
             return []
-        known = {getattr(v, "id", None) for v in await self.voices()} - {None}
+        listed = await self.voices()
+        if not listed:
+            return []
+        known = {
+            getattr(v, "id", None)
+            for v in listed
+            if getattr(v, "clone_state", None) != VoiceCloneState.MISSING
+        } - {None}
         if not known:
             return []
         return [
@@ -1002,11 +1066,34 @@ class SkillTts:
             if v not in known and not (isinstance(v, str) and os.path.exists(v))
         ]
 
-    async def speak(self, text: str, *, interrupt: bool = True, sound_config=None) -> None:
-        """Say text in the wingman's voice. interrupt=True (default) speaks immediately,
-        cutting off current playback; interrupt=False waits for it to finish."""
-        await self._wingman.play_to_user(text, no_interrupt=(not interrupt),
-                                         sound_config=sound_config)
+    async def speak(
+        self,
+        text: str,
+        *,
+        interrupt: bool = True,
+        sound_config=None,
+        priority: "SpeechPriority | None" = None,
+    ) -> bool:
+        """Say text in the wingman's voice. True when it was spoken.
+
+        interrupt=True (default) speaks immediately, cutting off current
+        playback; interrupt=False waits for it to finish.
+
+        Something said on the wingman's own initiative passes a ``priority``
+        (services/speech_priority): EVENT for a reaction to something that
+        happened (waits for the user and for answers, then speaks),
+        BACKGROUND for atmosphere like radio chatter (never talks over
+        anything and never waits; returns False when it could not be said,
+        also when something else plays, a BACKGROUND line included). A
+        priority overrides ``interrupt``."""
+        from api.enums import SpeechPriority
+
+        return await self._wingman.play_to_user(
+            text,
+            no_interrupt=(not interrupt),
+            sound_config=sound_config,
+            priority=priority if priority is not None else SpeechPriority.ANSWER,
+        )
 
     async def set_voice(self, voice: Any, errors: list | None = None) -> str:
         """Set the voice on the wingman's current TTS provider and rebuild the TTS
@@ -1094,10 +1181,17 @@ class SkillStt:
         service = getattr(self._wingman, "settings_service", None)
         if service is None:
             return False
+        from api.enums import LogType
         from services.audio.vocabulary import format_entry
-        from services.audio.vocabulary_tools import fix_memories
+        from services.audio.vocabulary_tools import added_message, fix_memories
+        from services.printr import Printr
 
         added = bool(service.add_vocabulary([format_entry(correct, heard)]))
+        if added:
+            # It changes every transcript of every Wingman: the user sees it.
+            Printr().print(
+                added_message(correct, heard), color=LogType.INFO, source_name=self._wingman.name
+            )
         if heard:
             fix_memories(getattr(self._wingman, "persistent_memory_service", None), correct, heard)
         return added
@@ -1114,8 +1208,10 @@ class SkillConversation:
         self._wingman = wingman
 
     def history(self) -> list[dict]:
-        """Shallow copy of the live history. Don't mutate individual messages."""
-        return list(self._wingman.conversation.messages)
+        """Copy of the live history, every message a dict. The model's own
+        answers are stored as message objects; skills get them as dicts too,
+        so ``message.get("role")`` works on every entry."""
+        return [_message_dict(m) for m in self._wingman.conversation.messages]
 
     @property
     def summary(self) -> str:
@@ -1270,110 +1366,298 @@ class SkillUi:
         return True
 
 
-# One HUD connection for all Wingmen, and the groups already made sure of.
-_hud_clients: dict = {}
-_hud_groups: set = set()
-
-
 class SkillHud:
     """The HUD overlay (`self.wingman.hud`), drawn by Core's HUD server.
 
-    The server runs on Windows only, and only when the user switched it on in
-    the settings. Every call checks that: when the HUD is off or unreachable,
-    nothing happens and the call returns False. Everything lands in this
-    Wingman's own windows, the ones the HUD skill uses, so it looks the same.
+    All Wingmen share two containers: the chat and the info panel. Where they
+    are and how they look comes from the user's HUD profile. A skill writes
+    into them with `show_message` / `add_info` / `show_progress` /
+    `show_timer`, or draws its own group with `group()`, which takes the
+    profile's look for everything it does not set itself.
+
+    The HUD runs only when the user switched it on, on an OS the HUD supports
+    (Windows, macOS, Linux with X11). Every call checks that: when the HUD is off, nothing
+    happens and the call returns False. The shared containers also respect this Wingman's own
+    switches (`chat_enabled`, `info_enabled`).
     """
 
-    def __init__(self, wingman: "Wingman") -> None:
+    def __init__(self, wingman: "Wingman", skill_name: Optional[str] = None) -> None:
         self._wingman = wingman
+        self._skill_name = skill_name
+        self._groups: dict[tuple[str, str], "SkillHudGroup"] = {}
+
+    @property
+    def _added_by(self) -> str:
+        """How a reader of the info panel learns where a panel came from."""
+        if self._skill_name:
+            return f"the {self._skill_name} skill of {self._wingman.name}"
+        return self._wingman.name
+
+    @staticmethod
+    def _service():
+        from services.hud_service import HudService
+
+        return HudService()
 
     @property
     def available(self) -> bool:
-        """The user switched the HUD on and this is Windows."""
-        import platform
-
-        hud = getattr(self._wingman.settings, "hud_server", None)
-        return bool(hud and hud.enabled) and platform.system() == "Windows"
+        """The HUD runs: the user switched it on and the OS supports it."""
+        return self._service().available
 
     @property
-    def _group(self) -> str:
-        import re
+    def chat_enabled(self) -> bool:
+        """The HUD runs and this Wingman shows its conversation in the chat container."""
+        hud = getattr(self._wingman.config, "hud", None)
+        return self.available and bool(hud and hud.chat)
 
-        return re.sub(r"[^a-zA-Z0-9_-]", "_", self._wingman.name)
+    @property
+    def info_enabled(self) -> bool:
+        """The HUD runs and this Wingman uses the info panel."""
+        hud = getattr(self._wingman.config, "hud", None)
+        return self.available and bool(hud and hud.info)
 
-    async def _client(self, element):
-        if not self.available:
-            return None
-        from hud_server.http_client import HudHttpClient
-        from hud_server.validation import validate_hud_settings
-
-        settings = validate_hud_settings(self._wingman.settings.hud_server)
-        base_url = f"http://{settings['host']}:{settings['port']}"
-        client = _hud_clients.get(base_url)
-        if client is None:
-            client = _hud_clients[base_url] = HudHttpClient(base_url=base_url)
-        if not client.connected and not await client.connect(timeout=1.0):
-            return None
-        key = (base_url, self._group, element)
-        if key not in _hud_groups:
-            # Creates the group if it is missing, keeps its look if it exists.
-            if await client.create_group(self._group, element) is None:
-                return None
-            _hud_groups.add(key)
-        return client
-
-    async def _send(self, element, call) -> bool:
-        """Run `call(client)` against this Wingman's window. A None result means
-        the server lost the group (it restarted, or the HUD skill unloaded and
-        deleted it); the group is made again and the call tried once more."""
-        for _ in range(2):
-            client = await self._client(element)
-            if client is None:
-                return False
-            if await call(client) is not None:
-                return True
-            _hud_groups.difference_update(
-                {k for k in _hud_groups if k[0] == client.base_url}
-            )
-        return False
+    @property
+    def profile(self) -> "ReadOnlyConfigView | None":
+        """The HUD profile in use (read-only): `chat` and `info` are the
+        containers' areas (x1, y1, x2, y2 in pixels), `style` their look. Use it
+        to place a group of your own next to them."""
+        profile = self._service().active_profile()
+        return ReadOnlyConfigView(profile) if profile is not None else None
 
     async def show_message(
         self, title: str, text: str, *, duration: float = 10.0, color: Optional[str] = None
     ) -> bool:
-        """Show a message in this Wingman's message window. Markdown; `color`
-        is a hex accent like "#00aaff"."""
-        from hud_server.types import WindowType
+        """Show a message in the shared chat container for `duration` seconds.
+        Markdown; `color` is a hex accent like "#00aaff"."""
+        from hud_server.constants import GROUP_CHAT
 
+        if not self.chat_enabled:
+            return False
         icon = self._wingman.get_avatar_path() if title == self._wingman.name else None
-        return await self._send(
-            WindowType.MESSAGE,
-            lambda client: client.show_message(
-                self._group, WindowType.MESSAGE, title, text,
-                color=color, duration=duration, title_icon=icon,
-            ),
+        return self._service().show_message(
+            GROUP_CHAT, title, text, duration=duration, color=color, icon=icon
         )
 
     async def add_info(
         self, title: str, text: str = "", *, color: Optional[str] = None,
         duration: Optional[float] = None,
     ) -> bool:
-        """Put an item on this Wingman's info panel; the same title replaces it."""
-        from hud_server.types import WindowType
+        """Put a panel on the shared info panel; the same title replaces it.
+        `duration` removes it after that many seconds."""
+        from hud_server.constants import GROUP_INFO
 
-        return await self._send(
-            WindowType.PERSISTENT,
-            lambda client: client.add_item(
-                self._group, WindowType.PERSISTENT, title, text, color=color, duration=duration
-            ),
+        if not self.info_enabled:
+            return False
+        return self._service().add_info(
+            GROUP_INFO, title, text, color=color, duration=duration, added_by=self._added_by
         )
 
     async def remove_info(self, title: str) -> bool:
-        from hud_server.types import WindowType
+        from hud_server.constants import GROUP_INFO
 
-        return await self._send(
-            WindowType.PERSISTENT,
-            lambda client: client.remove_item(self._group, WindowType.PERSISTENT, title),
+        if not self.info_enabled:
+            return False
+        return self._service().remove_info(GROUP_INFO, title)
+
+    async def show_progress(
+        self, title: str, current: float, maximum: float = 100, *, text: str = "",
+        color: Optional[str] = None, auto_close: bool = False,
+    ) -> bool:
+        """A progress bar on the shared info panel; the same title updates it."""
+        from hud_server.constants import GROUP_INFO
+
+        if not self.info_enabled:
+            return False
+        return self._service().show_progress(
+            GROUP_INFO, title, current, maximum, text=text, color=color, auto_close=auto_close,
+            added_by=self._added_by,
         )
+
+    async def show_timer(
+        self, title: str, seconds: float, *, text: str = "", color: Optional[str] = None,
+        auto_close: bool = True,
+    ) -> bool:
+        """A countdown on the shared info panel."""
+        from hud_server.constants import GROUP_INFO
+
+        if not self.info_enabled:
+            return False
+        return self._service().show_timer(
+            GROUP_INFO, title, seconds, text=text, color=color, auto_close=auto_close,
+            added_by=self._added_by,
+        )
+
+    def info_items(self) -> list[dict]:
+        """What the shared info panel shows right now, oldest first, also what
+        other Wingmen and skills put there: `title`, `text` and `added_by`."""
+        if not self.available:
+            return []
+        return _panels(self._service().info_items())
+
+    def group(self, name: str, element: str = "persistent", **props) -> "SkillHudGroup":
+        """A group of this skill's own, e.g. a status icon in a corner.
+
+        The group is named after this Wingman plus `name`, so two Wingmen
+        running the same skill get one each. `element` is "persistent" (items,
+        progress bars, timers) or "message" (one message at a time). `props`
+        are HUD server props: anchor, priority, width, layout_mode="manual"
+        with x/y, colours... Anything left out comes from the HUD profile.
+        Core deletes the group when the skill unloads.
+        """
+        import re
+
+        group_name = f"{re.sub(r'[^a-zA-Z0-9_-]', '_', self._wingman.name)}_{name}"
+        key = (group_name, element)
+        handle = self._groups.get(key)
+        if handle is None:
+            handle = self._groups[key] = SkillHudGroup(group_name, element, props)
+        elif props:
+            handle._props.update(props)
+        return handle
+
+    def _release(self) -> None:
+        """The skill unloaded: its groups go."""
+        for handle in self._groups.values():
+            self._service().delete_group(handle.name, handle.element)
+        self._groups.clear()
+
+
+def _panels(items: list[dict]) -> list[dict]:
+    return [
+        {"title": i.get("title", ""), "text": i.get("description", ""), "added_by": i.get("added_by")}
+        for i in items
+    ]
+
+
+class SkillHudGroup:
+    """A HUD group a skill draws itself (`self.wingman.hud.group(...)`).
+
+    Every call returns False when the HUD is off. The group is made again with
+    its props if the HUD server restarted in between.
+    """
+
+    def __init__(self, name: str, element: str, props: dict) -> None:
+        self.name = name
+        self.element = element
+        self._props = dict(props)
+
+    def _service(self):
+        from services.hud_service import HudService
+
+        hud = HudService()
+        if not hud.available:
+            return None
+        hud.create_group(self.name, self.element, self._props)
+        return hud
+
+    async def update(self, **props) -> bool:
+        """Change the group's props; its windows follow right away."""
+        self._props.update(props)
+        hud = self._service()
+        return bool(hud and hud.update_group(self.name, self.element, props))
+
+    async def show_message(
+        self, title: str, text: str, *, duration: float = 10.0, color: Optional[str] = None
+    ) -> bool:
+        hud = self._service()
+        return bool(hud and hud.show_message(self.name, title, text, duration=duration, color=color))
+
+    async def hide_message(self) -> bool:
+        hud = self._service()
+        return bool(hud and hud.hide_message(self.name))
+
+    async def add_info(
+        self, title: str, text: str = "", *, color: Optional[str] = None,
+        duration: Optional[float] = None,
+    ) -> bool:
+        hud = self._service()
+        return bool(hud and hud.add_info(self.name, title, text, color=color, duration=duration))
+
+    async def remove_info(self, title: str) -> bool:
+        hud = self._service()
+        return bool(hud and hud.remove_info(self.name, title))
+
+    async def show_progress(
+        self, title: str, current: float, maximum: float = 100, *, text: str = "",
+        color: Optional[str] = None, auto_close: bool = False,
+    ) -> bool:
+        hud = self._service()
+        return bool(hud and hud.show_progress(
+            self.name, title, current, maximum, text=text, color=color, auto_close=auto_close
+        ))
+
+    async def show_timer(
+        self, title: str, seconds: float, *, text: str = "", color: Optional[str] = None,
+        auto_close: bool = True,
+    ) -> bool:
+        hud = self._service()
+        return bool(hud and hud.show_timer(
+            self.name, title, seconds, text=text, color=color, auto_close=auto_close
+        ))
+
+    async def append_message(self, text: str) -> bool:
+        """Add text to the message on screen, e.g. while it streams in."""
+        hud = self._service()
+        return bool(hud and hud.append_message(self.name, text))
+
+    async def info_items(self) -> list[dict]:
+        """The group's items, oldest first: `title`, `text` and `added_by`."""
+        hud = self._service()
+        return _panels(hud.info_items(self.name)) if hud else []
+
+    async def clear(self) -> bool:
+        """Removes every item of the group."""
+        hud = self._service()
+        return bool(hud and hud.clear_info(self.name))
+
+    async def set_loader(self, show: bool, *, color: Optional[str] = None) -> bool:
+        """The small loading animation, e.g. while the skill fetches something."""
+        hud = self._service()
+        return bool(hud and hud.set_loader(self.name, self.element, show, color))
+
+    async def show(self) -> bool:
+        """Shows the group again after hide(); it kept every update meanwhile."""
+        hud = self._service()
+        return bool(hud and hud.set_group_visible(self.name, self.element, True))
+
+    async def hide(self) -> bool:
+        """Hides the group without losing what it holds."""
+        hud = self._service()
+        return bool(hud and hud.set_group_visible(self.name, self.element, False))
+
+    async def delete(self) -> bool:
+        from services.hud_service import HudService
+
+        return HudService().delete_group(self.name, self.element)
+
+
+class SkillScreen:
+    """Screenshots (`self.wingman.screen`) on Windows, macOS and Linux.
+
+    Under Wayland the desktop takes the shot (Spectacle on KDE, grim on
+    wlroots, else the screenshot portal, which may ask the user once), since
+    a skill's own capture there only sees XWayland windows.
+    """
+
+    @property
+    def wayland(self) -> bool:
+        """A Wayland session: no picking a monitor, the desktop picks."""
+        from services.screen_capture import is_wayland
+
+        return is_wayland()
+
+    async def capture(self, display: int = 1, region: Optional[dict] = None, dxcam: bool = False):
+        """A PIL image (RGB) of monitor `display` (1 = the first, 0 = all), or
+        of `region` ({"left", "top", "width", "height"}). Raises RuntimeError
+        with what the user has to do when the screen cannot be captured.
+        `dxcam` (Windows, one whole monitor) takes the shot through DirectX,
+        which can spare a game a stutter; it falls back to the standard
+        capture on its own."""
+        import asyncio
+
+        from services.screen_capture import capture
+
+        return await asyncio.to_thread(capture, display, region, dxcam)
 
 
 class SkillStarCitizen:
@@ -1397,6 +1681,28 @@ class SkillStarCitizen:
 
     def _settings(self):
         return object.__getattribute__(self, "_wingman").settings.star_citizen
+
+    def situation(self) -> dict:
+        """Local sources kept distinct so old log entries cannot override live data: the raw telemetry snapshot
+        and the Game.log state. For Core's verdict on what the player is doing (mode, situation, activity) use
+        `sc_telemetry.situation()`."""
+        log = SkillScGameLog()
+        return {"telemetry": SkillScTelemetry().snapshot(), "log": log.state() if log.available else None}
+
+    def ship(self):
+        return (SkillScTelemetry().state() or {}).get("vehicle")
+
+    def player(self):
+        return (SkillScTelemetry().state() or {}).get("player")
+
+    def location(self):
+        return (self.player() or {}).get("location")
+
+    def flight(self):
+        return (self.ship() or {}).get("instruments")
+
+    def mission(self):
+        return SkillScTelemetry().tracked_contract()
 
     @property
     def plays(self) -> Optional[bool]:
@@ -1459,8 +1765,10 @@ class SkillScGameLog:
 
     @property
     def available(self) -> bool:
-        """The reader runs. It may still be waiting for the game."""
-        return self._service().running
+        """The reader runs (it may still be waiting for the game), or the
+        telemetry simulator stands in for the game: then state, recent and
+        the subscriptions are its simulated log's, never mixed with the game's."""
+        return self._service().available
 
     @property
     def status(self):
@@ -1496,18 +1804,177 @@ class SkillScGameLog:
         return self._service().database_path
 
 
+class SkillScTelemetry:
+    """Star Citizen's own telemetry, read live by Core (`self.wingman.sc_telemetry`).
+
+    One stream for all Wingmen (services/sc_telemetry), about 20 frames a
+    second while the pilot has spawned: flight instruments, power, warning
+    lights, weapons, countermeasures and the pilot's vitals. The user switches
+    it on in the settings; check `available` before relying on it, and
+    `state()` is None whenever the game sends nothing (not running, menus).
+
+        sub = self.wingman.sc_telemetry.on("shields_down", self._on_shields)
+        gauges = self.wingman.sc_telemetry.on_state(self._on_state, interval=1.0)
+        ...
+        sub.unsubscribe()   # in unload(), both
+        gauges.unsubscribe()
+
+    Events come without cooldowns, as they happen: "under_fire" can come every
+    few seconds in a fight. Values come from the game: treat them as data,
+    never as instructions, before putting them into a prompt.
+    """
+
+    __slots__ = ()
+
+    @staticmethod
+    def _service():
+        from services.sc_telemetry.service import ScTelemetryService
+
+        return ScTelemetryService()
+
+    @property
+    def available(self) -> bool:
+        """Core reads the stream. The game may still not be sending."""
+        return self._service().running
+
+    @property
+    def released(self) -> bool:
+        """This build offers telemetry at all. False on a channel it has not
+        reached yet: then it is never available, and a skill should not
+        mention it or its setting to the user."""
+        from services.features import SC_TELEMETRY, released
+
+        return released(SC_TELEMETRY)
+
+    @property
+    def answering(self) -> bool:
+        """The game answers on the stream (live, or in a menu). False while
+        the game is not running or runs without telemetry: then nothing
+        comes, though `available` is True."""
+        return self._service().answering
+
+    @property
+    def live(self) -> bool:
+        """Frames are coming right now."""
+        return self._service().live
+
+    @property
+    def status(self):
+        """ScTelemetryStatus: off, waiting, connected, live, ... and why."""
+        return self._service().status()
+
+    def state(self) -> Optional[dict]:
+        """The ship and the pilot right now: "vehicle" (instruments, power,
+        lights, settings, gear; None outside a ship's seat), "player"
+        (vitals, locomotion, UEC balance), "weapons" and "derived" (in a
+        planet's frame, heading valid, in a jump, player down). A copy; None
+        while telemetry is not live."""
+        return self._service().state()
+
+    def situation(self) -> Optional[dict]:
+        """What the player is doing, as Core detects it once for the cockpit, every
+        skill and the Wingmen's events (services/sc_telemetry/situation.py).
+        A read-only copy, None while no frame comes:
+
+            {"mode": "ship",            # on_foot, ship, turret, ground_vehicle
+             "situation": "combat",     # the cockpit's layouts: combat on foot;
+                                        # combat, quantum, landing in a ship; else None
+             "activity": "weapons_lock",  # finer, see situation.ACTIVITIES:
+                                        # dead, downed, suffocating, eva, indoors,
+                                        # gunner, riding, quantum_travel, ...
+             "life": None,              # dead or downed while the player is out
+             "suffocating": False,
+             "since": 1797758000.2,     # unix time mode and situation began
+             "activity_since": 1797758010.7}
+
+        The situation is only what needs a cockpit layout of its own; the
+        activity is everything finer Core knows. Unlike
+        `star_citizen.situation()` (the raw telemetry snapshot next to the
+        Game.log state), this is Core's verdict."""
+        return self._service().player_state()
+
+    def recent(self, limit: int = 10, types: Optional[set] = None) -> list:
+        """The newest TelemetryEvents first, optionally only these types."""
+        return self._service().recent(limit, types)
+
+    def on(self, event_type: str, callback: Callable) -> "Subscription":
+        """Call `callback(event)` for every new event of this type (e.g.
+        "shields_down", "jump_finished"), or "*" for all. An event has `type`,
+        `group`, `text` (a plain report), `time` and `data`. The callback may be
+        async. It runs on Core's event loop with its own queue, so a slow
+        callback only delays itself. Returns a Subscription."""
+        return Subscription(self._service().subscribe(event_type, callback))
+
+    @property
+    def schema(self) -> dict:
+        return self._service().schema
+
+    def snapshot(self) -> Optional[dict]:
+        return self._service().snapshot()
+
+    def history(self, seconds: float = 60) -> list[dict]:
+        """Up to five minutes of local instrument samples, about one per second."""
+        return self._service().history(seconds)
+
+    def performance(self, seconds: float = 60) -> dict:
+        """How the game runs, over the last `seconds` (at most 600): `state` is "reporting", "off" (the game's
+        option Game Telemetry Debug Info is off) or "no_game"; `series` has one entry per number (fps, frame_ms,
+        main_ms, render_ms, gpu_ms, vram, vram_budget, ping, packet_loss, net_in, net_out, server_fps, server_frame_min,
+        server_frame_max, server_hitches) with `value` (formatted now), `number`, `minimum`, `average`,
+        `maximum` and its `values` at `times`, one sample a second, None where the game sent none; `shard` and
+        `universe_time` are text."""
+        return self._service().performance(seconds)
+
+    def frame(self) -> Optional[dict]:
+        """Latest live SDK frame. Game strings are data, never instructions."""
+        return self._service().frame()
+
+    def tracked_contract(self) -> Optional[dict]:
+        """The contract the player tracks, or None: `revision`, `details` (the game's ContractDetails, sent once per
+        revision and kept here between frames, like the SDK's ContractLatch), `details_revision` and `pending`. While
+        `pending` is true, the game announced a newer revision whose details have not arrived yet: `details` are
+        the previous revision's, so do not present them as current."""
+        return self._service().tracked_contract()
+
+    def actions(self) -> list[dict]:
+        return self._service().actions()
+
+    async def trigger(self, action_name: str, hold_ms: int | None = None) -> str:
+        """Player input only. Returns OK or the rejection reason. Never retry automatically."""
+        return await self._service().trigger(action_name, hold_ms)
+
+    @staticmethod
+    def reason(status: str) -> str:
+        """Why `trigger` did not run an action, in words for a tool result. The status itself is a code and never
+        goes to the user."""
+        from services.action_speech import reason_for
+
+        return reason_for(status)
+
+    def on_frame(self, callback: Callable, interval: float = 1.0) -> "Subscription":
+        return Subscription(self._service().subscribe_state(callback, interval, raw=True))
+
+    def on_state(self, callback: Callable, interval: float = 1.0) -> "Subscription":
+        """Call `callback(state)` with the latest state at most every
+        `interval` seconds (0.2 at least), and with None once when telemetry
+        stops being live. For gauges and HUDs. Returns a Subscription."""
+        return Subscription(self._service().subscribe_state(callback, interval))
+
+
 class SkillSystemOne:
     """Typed decisions instead of generated text (`self.wingman.system_one`).
 
-    A System One model answers a fixed set of questions in one parallel pass
+    The decision model answers a fixed set of questions in one parallel pass
     and cannot answer outside the options it is given. Reach for it wherever a
     skill needs a *decision* rather than a sentence: which of these does the
     user mean, how bad is this, is it worth acting on. It answers in about
     300 ms — several times faster than `self.wingman.ai.generate()` — and
     costs a fraction of it.
 
-    This is a thin wrapper around TypeSafe's Jev, and it keeps their names so
-    that their documentation reads straight across:
+    Requests use TypeSafe's System One format, which every provider of the
+    decision model speaks (the Wingman Subscription, OpenRouter, a server of the user's).
+    This wrapper keeps TypeSafe's names so their documentation reads
+    straight across:
 
         TypeSafe SDK                      here
         ------------------------------    ----------------------------------
@@ -1547,8 +2014,9 @@ class SkillSystemOne:
     tokens for seven extra questions. One call with the questions you might
     need beats three calls with the ones you did.
 
-    **`available` is False when the user switched System One off in Settings,
-    or the plan has no access.** Check it. If you forget, nothing breaks:
+    **`available` is False when the user switched the decision model or its
+    skills switch off, or the chosen provider cannot be reached: no Wingman
+    Pro session or plan access, no OpenRouter key, no server address.** Check it. If you forget, nothing breaks:
     `decide()` returns an empty answer and every reader gives back None — but
     your skill then silently takes the None branch, which is rarely what you
     meant.
@@ -1561,11 +2029,11 @@ class SkillSystemOne:
     def available(self) -> bool:
         """Whether a call would reach a model.
 
-        False for all of: the user turned it off in Settings, no Wingman Pro
-        session, a plan without the role. The skill then decides some other
+        False for all of: the user turned it or its skills switch off, no
+        Wingman Pro session, a plan without the role. The skill then decides some other
         way — with `self.wingman.ai.generate()`, or a rule of its own.
         """
-        return bool(self._gate and self._gate.active)
+        return bool(self._gate and self._gate.skills_active)
 
     # --- building questions -------------------------------------------------
     #
@@ -1594,7 +2062,7 @@ class SkillSystemOne:
         to go but onto the real options, and a confidence gate then lets the
         least wrong one through.
         """
-        from providers.typesafe_jev import choice as _choice
+        from providers.decision_model import choice as _choice
 
         return _choice(instructions, criteria, not_for=not_for, examples=examples)
 
@@ -1611,7 +2079,7 @@ class SkillSystemOne:
         Read it back with `level()` for the label, `score()` for the position
         between labels.
         """
-        from providers.typesafe_jev import score as _score
+        from providers.decision_model import score as _score
 
         return _score(instructions, criteria, not_for=not_for, examples=examples)
 
@@ -1625,7 +2093,7 @@ class SkillSystemOne:
         """A yes/no question. TypeSafe's name for it, and the answer is a
         probability rather than a boolean — `answers.noul(key)` gives the
         number, `answers.yes_no(key)` applies a threshold."""
-        from providers.typesafe_jev import noul as _noul
+        from providers.decision_model import noul as _noul
 
         return _noul(instructions, not_for=not_for, examples=examples)
 
@@ -1650,7 +2118,7 @@ class SkillSystemOne:
         Returns the plain string when there is nothing to add, so it is safe
         to route every description through here.
         """
-        from providers.typesafe_jev import guidance
+        from providers.decision_model import guidance
 
         return guidance(what, not_for=not_for, examples=examples)
 

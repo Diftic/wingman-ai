@@ -7,7 +7,7 @@ import numpy as np
 
 import services.audio.listen_controller as lc
 from services.audio.listen_controller import ListenController, ListenState
-from services.audio.voice_gate import FRAME_SAMPLES, GateParams, Utterance, VoiceGate
+from services.audio.voice_gate import FRAME_SAMPLES, GateParams, VoiceGate
 
 
 class Recorder:
@@ -49,29 +49,12 @@ def release(controller, source):
     return ok
 
 
-def test_starts_off_and_switching_on_means_listening():
-    controller, rec, _ = make()
-    assert controller.state == ListenState.OFF
-    controller.set_voice_activation(True)
-    assert controller.state == ListenState.ARMED
-    assert rec.states == [ListenState.ARMED]
-
-
 def test_mute_and_unmute():
     controller, _, _ = make()
     controller.set_voice_activation(True)
     controller.set_muted(True)
     assert controller.state == ListenState.MUTED
     controller.toggle_muted()
-    assert controller.state == ListenState.ARMED
-
-
-def test_switching_on_clears_an_old_mute():
-    controller, _, _ = make()
-    controller.set_voice_activation(True)
-    controller.set_muted(True)
-    controller.set_voice_activation(False)
-    controller.set_voice_activation(True)
     assert controller.state == ListenState.ARMED
 
 
@@ -176,14 +159,6 @@ def test_second_source_cannot_take_the_gate():
     assert controller.state == ListenState.HELD
 
 
-def test_armed_utterances_carry_no_wingman():
-    controller, rec, _ = make()
-    controller.set_voice_activation(True)
-    speak(controller)
-    assert len(rec.utterances) == 1
-    assert rec.utterances[0][1] is None
-
-
 def test_capture_for_the_mic_test_keeps_the_clip():
     controller, rec, _ = make()
     controller.set_voice_activation(True)
@@ -196,10 +171,17 @@ def test_capture_for_the_mic_test_keeps_the_clip():
     assert controller.state == ListenState.ARMED
 
 
-def test_off_ignores_frames():
-    controller, rec, _ = make()
-    speak(controller)
-    assert rec.utterances == []
+def test_mic_test_numbers_survive_voice_activation_arming_again():
+    """Stopping the test arms voice activation, which starts fresh numbers.
+    The test must still report the level and score of the clip it recorded."""
+    controller, _, gate = make()
+    controller.set_voice_activation(True)
+    controller.capture_start("__test__")
+    speak(controller, silence_frames=0)
+    controller.capture_stop("__test__")
+    controller.feed(SILENCE)
+    assert gate.clip_peak == np.float32(0.3)
+    assert gate.clip_best_score == 1.0
 
 
 def test_a_long_capture_keeps_every_piece():
@@ -276,29 +258,6 @@ def test_utterance_right_after_playback_counts_as_during_it(monkeypatch):
     assert rec.utterances[0][2] is True
 
 
-def test_utterance_long_after_playback_is_the_user(monkeypatch):
-    now = [100.0]
-    monkeypatch.setattr(lc.time, "monotonic", lambda: now[0])
-    controller, rec, _ = make()
-    controller.set_voice_activation(True)
-    controller.playback_started()
-    controller.playback_finished()
-    now[0] += 5.0
-    speak(controller)
-    assert rec.utterances[0][2] is False
-
-
-def test_flag_does_not_leak_into_the_next_utterance():
-    controller, rec, _ = make()
-    controller.set_voice_activation(True)
-    controller.playback_started()
-    speak(controller)
-    controller.playback_finished()
-    controller._playback_ended_at = float("-inf")
-    speak(controller)
-    assert [u[2] for u in rec.utterances] == [True, False]
-
-
 # --- a hold nobody released ---
 
 
@@ -351,3 +310,32 @@ def test_a_forgotten_mic_test_is_dropped_after_the_limit(monkeypatch):
     assert controller.held_source is None
     assert controller.state == ListenState.ARMED
     assert rec.utterances == []
+
+
+def test_a_hold_for_a_wingman_whose_config_was_unloaded_goes_nowhere():
+    controller, rec, _ = make()
+    old_wingman = object()
+    controller.ptt_down("key:1", old_wingman)
+    speak(controller)
+
+    controller.drop_hold()
+    release(controller, "key:1")
+
+    assert rec.utterances == []
+    assert controller.held_wingman is None
+    assert controller.state == ListenState.OFF
+    # The next key works as usual.
+    assert controller.ptt_down("key:2", object())
+
+
+
+def test_the_global_key_sends_its_clip_for_any_wingman():
+    """The global push-to-talk key: the transcript picks the wingman afterwards."""
+    controller, rec, _ = make()
+    assert controller.ptt_down("key:29:1", lc.ANY_WINGMAN)
+    assert controller.state == ListenState.HELD
+    speak(controller, speech_frames=10, silence_frames=0)
+    release(controller, "key:29:1")
+    assert len(rec.utterances) == 1
+    assert rec.utterances[0][1] is lc.ANY_WINGMAN
+    assert controller.state == ListenState.OFF

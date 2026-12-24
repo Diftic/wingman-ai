@@ -17,14 +17,17 @@ import mouse.mouse as mouse
 from api.commands import (
     AudioLibraryPlaybackFinishedCommand,
     CoreStateChangedCommand,
+    HudProfilesChangedCommand,
     LogCommand,
     ScGameLogStateChangedCommand,
+    ScTelemetryStateChangedCommand,
     SttVocabularyChangedCommand,
     VoiceActivationMutedCommand,
 )
 from api.enums import (
-    CommandTag,
     ConversationProvider,
+    DecisionModelProvider,
+    CommandTag,
     CoreState,
     LocalAiMode,
     LogSource,
@@ -35,6 +38,19 @@ from api.enums import (
 )
 from api.interface import (
     ScGameLogStatus,
+    ScTelemetryCatalogField,
+    CockpitLibraryState,
+    CockpitLibraryUpdate,
+    ObsSendResult,
+    ObsSource,
+    ObsState,
+    ScTelemetryLive,
+    ScTelemetryPanel,
+    ScTelemetryTrends,
+    ScSimulatorStatus,
+    ScSimulatorUpdate,
+    ScTelemetryStatus,
+    StarCitizenActionInfo,
     SettingsConfig,
     StarCitizenGameFolder,
     StarCitizenSetup,
@@ -46,6 +62,7 @@ from api.interface import (
     AvatarVariant,
     BenchmarkResult,
     CommandJoystickConfig,
+    InputBinding,
     Config,
     ConfigWithDirInfo,
     CoreStatusResponse,
@@ -97,10 +114,16 @@ from services.file import (
     get_prompt,
 )
 from services.audio.device_names import with_full_names
+from services.backstory import parse_enhanced_backstory
 from services.model_downloader import ModelDownloader
+from services.cockpit_library import CockpitLibrary, Conflict, TooLarge
+from services.lan_address import lan_addresses
+from services.provider_errors import report_failed_lookup
 from services.sc_gamelog.service import ScGameLogService
+from services.sc_telemetry.service import ScTelemetryService
 from services.star_citizen.game_folder import inspect_game_folder
-from services.star_citizen.setup import StarCitizenSetupService, log_reader_on
+from services.star_citizen.setup import StarCitizenSetupService, log_reader_on, telemetry_on
+from services.star_citizen.setup import summary as star_citizen_summary
 from services import avatar_studio
 from services.stt_provider_manager import SttProviderManager
 from services.stt_service import SttService
@@ -110,15 +133,17 @@ from services.local_model_manager import LocalModelManager
 from services.voice_service import VoiceService
 from services.settings_service import SettingsService
 from services.config_service import ConfigService
+from services.hud_service import HudService
 from services.audio_player import AudioPlayer
 from services.audio_library import AudioLibrary
 from services.benchmark import Benchmark
-from services.image_processing import process_image, validate_image_mime
-from services.model_metadata import ModelMetadataService
+from services.image_processing import process_images, validate_image_mime
+from services.model_metadata import conversation_model_id, get_model_metadata_service
 from services.audio import (
     AudioInput,
     GateParams,
     ListenController,
+    ANY_WINGMAN,
     ListenState,
     SileroVad,
     TranscriptionWorker,
@@ -128,6 +153,8 @@ from services.audio import (
 from services.audio.transcription_worker import RECORDING_PATH
 from services.audio.vocabulary import apply_override, diff_override, list_presets, load_preset, spoken_names
 from services.config_manager import ConfigManager
+from services import input_bindings
+from services.decision_gate import DecisionGate
 from services import speech_text
 from services.printr import Printr
 from services.user_activity import user_activity
@@ -136,6 +163,7 @@ from services.system_manager import SystemManager
 from services.tower import Tower
 from services.websocket_user import WebSocketUser
 from hud_server.server import HudServer
+from hud_server.platform import hud_supported, unsupported_reason
 from hud_server.validation import validate_hud_settings, get_invalid_summary
 
 # Share of a transcript's words that must occur in what the wingman is saying
@@ -151,14 +179,23 @@ MIN_ECHO_RUN = 3
 # "Stop" said while the wingman is still thinking: the answer that starts
 # within this many seconds is cut off right away instead of being played.
 STOP_AHEAD_SECONDS = 6.0
+# How long the global push-to-talk key must be held before the client shows
+# a recording. Its default is the period: a typed one is up well before this.
+GLOBAL_PTT_ANNOUNCE_S = 0.3
+# A push-to-talk press (key down to the clip being dropped, which includes the
+# release grace) shorter than this is a tap, not a try to talk: a silent
+# microphone is not reopened for it. Keys like Delete get tapped all the time.
+SILENT_MIC_MIN_PRESS_S = 1.0
 
 
 def _key_source(key) -> str:
     """What identifies a key while it is held. The scan code, not the name:
     the hook may name the same key differently on the way down and up
     ("shift" against "left shift"), and a release under another name would
-    leave the key held for good."""
-    return f"key:{key.scan_code}"
+    leave the key held for good. With the extended flag, since left and right
+    Ctrl share a scan code on Windows."""
+    scan_code, extended = input_bindings.held_key(key)
+    return f"key:{scan_code}:{int(extended)}"
 
 
 def _words(text: str) -> list[str]:
@@ -183,6 +220,9 @@ class WingmanCore(WebSocketUser):
         self.system_manager = system_manager
         self.is_client_logged_in: bool = False
         self.client_plan: str = "Free"
+        self.client_was_signed_in = False
+        """Somebody signed in since Core started (services/attribution.py)."""
+        self._started_at = time.monotonic()
         self.client_account_name: str = ""
 
         self.router = APIRouter()
@@ -219,6 +259,45 @@ class WingmanCore(WebSocketUser):
             response_model=ScGameLogStatus,
             tags=tags,
         )
+        self.router.add_api_route(
+            methods=["GET"],
+            path="/sc-telemetry/status",
+            endpoint=self.get_sc_telemetry_status,
+            response_model=ScTelemetryStatus,
+            tags=tags,
+        )
+        self.router.add_api_route("/sc-telemetry/actions", self.get_sc_actions, methods=["GET"],
+                                  response_model=list[StarCitizenActionInfo], tags=tags)
+        self.router.add_api_route("/sc-telemetry/retry", self.retry_sc_telemetry, methods=["POST"], tags=tags)
+        self.router.add_api_route("/sc-telemetry/panels", self.get_sc_telemetry_panels, methods=["GET"],
+                                  response_model=list[ScTelemetryPanel], tags=tags)
+        self.router.add_api_route("/sc-telemetry/trends", self.get_sc_telemetry_trends, methods=["GET"],
+                                  response_model=ScTelemetryTrends, tags=tags)
+        self.router.add_api_route("/sc-telemetry/simulator", self.get_sc_simulator, methods=["GET"],
+                                  response_model=ScSimulatorStatus, tags=tags)
+        self.router.add_api_route("/sc-telemetry/simulator", self.update_sc_simulator, methods=["POST"],
+                                  response_model=ScSimulatorStatus, tags=tags)
+        self.router.add_api_route("/sc-telemetry/live", self.get_sc_telemetry_live, methods=["GET"],
+                                  response_model=ScTelemetryLive, tags=tags)
+        self.router.add_api_route("/cockpit/library", self.get_cockpit_library, methods=["GET"],
+                                  response_model=CockpitLibraryState, tags=tags)
+        self.router.add_api_route("/cockpit/library", self.save_cockpit_library, methods=["PUT"],
+                                  response_model=CockpitLibraryState, tags=tags)
+        self.router.add_api_route("/cockpit/obs", self.get_obs_state, methods=["GET"],
+                                  response_model=ObsState, tags=tags)
+        self.router.add_api_route("/cockpit/obs", self.send_cockpit_to_obs, methods=["POST"],
+                                  response_model=ObsSendResult, tags=tags)
+        self.router.add_api_route("/network/addresses", self.get_network_addresses, methods=["GET"],
+                                  response_model=list[str], tags=tags)
+        self.router.add_api_route("/sc-telemetry/simulator/live", self.get_sc_simulator_live, methods=["GET"],
+                                  response_model=ScTelemetryLive, tags=tags)
+        self.router.add_api_route("/sc-telemetry/preview", self.get_sc_telemetry_preview, methods=["GET"],
+                                  response_model=ScTelemetryLive, tags=tags)
+        self.router.add_api_route("/sc-telemetry/fields", self.get_sc_telemetry_fields, methods=["GET"],
+                                  response_model=list[ScTelemetryCatalogField], tags=tags)
+        self.router.add_api_route("/sc-telemetry/setup", self.setup_sc_telemetry, methods=["POST"], tags=tags)
+        self.router.add_api_route("/action-confirmation", self.answer_action, methods=["POST"], tags=tags)
+        self._sc_setup_lock = asyncio.Lock()
         # The Star Citizen step of the first-start setup. Its switches are
         # the normal skill and MCP toggles.
         self.router.add_api_route(
@@ -548,6 +627,7 @@ class WingmanCore(WebSocketUser):
             ("/settings/test/local-ai-embed", self.test_local_ai_embed),
             ("/settings/test/hud-server", self.test_hud_server),
             ("/settings/test/openai-compatible-tts", self.test_openai_compatible_tts),
+            ("/settings/test/decision-model", self.test_decision_model),
         ):
             self.router.add_api_route(
                 methods=["POST"],
@@ -627,6 +707,20 @@ class WingmanCore(WebSocketUser):
             path="/models/openrouter",
             response_model=list,
             endpoint=self.get_openrouter_models,
+            tags=tags,
+        )
+        self.router.add_api_route(
+            methods=["GET"],
+            path="/models/openrouter/decisions",
+            response_model=list,
+            endpoint=self.get_openrouter_decision_models,
+            tags=tags,
+        )
+        self.router.add_api_route(
+            methods=["GET"],
+            path="/models/decision-model-server",
+            response_model=list[str],
+            endpoint=self.get_decision_model_server_models,
             tags=tags,
         )
         self.router.add_api_route(
@@ -831,6 +925,14 @@ class WingmanCore(WebSocketUser):
         self.config_manager = config_manager
         self.config_manager.perform_hardware_scan(self.system_manager)
         self.config_service = ConfigService(config_manager=config_manager)
+
+        # HUD profiles and the shared HUD containers (_initialize_tower tells it
+        # which config's Wingmen load)
+        self.hud_service = HudService()
+        self.hud_service.configure(config_manager, self.config_service)
+        self.hud_service.broadcast_state = self._broadcast_hud_profiles
+        self.hud_service.run_on_main_loop = self._run_on_main_loop
+
         self.config_service.config_events.subscribe(
             "config_loaded", self.initialize_tower
         )
@@ -851,6 +953,7 @@ class WingmanCore(WebSocketUser):
         )
 
         self.tower: Tower = None
+        self.cockpit_library = CockpitLibrary()
 
         # HUD Server
         self._hud_server: Optional[HudServer] = None
@@ -893,6 +996,21 @@ class WingmanCore(WebSocketUser):
         self.settings_service.stt_done_callback = self._broadcast_ready
         self.settings_service.vocabulary_changed_callback = self._broadcast_vocabulary
         self.settings_service.settings_events.subscribe(
+            "input_bindings_changed", self.on_input_bindings_changed
+        )
+        # Picks the wingman for a global push-to-talk sentence that named none.
+        self._last_answer_from: Optional[str] = None
+        # Whether the global key was held long enough to show the recording.
+        self._global_ptt_announced = False
+        self._global_ptt_timer: Optional[threading.Timer] = None
+        # When the push-to-talk key that holds the microphone went down.
+        self._ptt_down_at = 0.0
+        # Keyboard keys held when a joystick button went down while recording.
+        self._joystick_recording_held: list = []
+        self.routing_decision_gate = DecisionGate(
+            wingman_name="Routing", settings=self.settings_service.settings
+        )
+        self.settings_service.settings_events.subscribe(
             "audio_devices_changed", self.on_audio_devices_changed
         )
         self.settings_service.settings_events.subscribe(
@@ -908,6 +1026,12 @@ class WingmanCore(WebSocketUser):
             "sc_gamelog_settings_changed", self._apply_sc_gamelog_settings
         )
         ScGameLogService().status_callback = self._broadcast_sc_gamelog_status
+        self.settings_service.settings_events.subscribe(
+            "sc_telemetry_settings_changed", self._apply_sc_telemetry_settings
+        )
+        self.secret_keeper.secret_events.subscribe("secrets_saved", self._telemetry_secret_saved)
+        ScTelemetryService().status_callback = self._broadcast_sc_telemetry_status
+        ScTelemetryService().passphrase_callback = self._keep_sc_telemetry_passphrase
 
         self.parakeet = Parakeet(
             settings=self.settings_service.settings.stt.parakeet,
@@ -976,7 +1100,7 @@ class WingmanCore(WebSocketUser):
             pocket_tts=self.pocket_tts,
         )
 
-        self.model_metadata_service = ModelMetadataService()
+        self.model_metadata_service = get_model_metadata_service()
 
         # Microphone: one stream, one voice gate, one state machine. Push-to-talk
         # and voice activation only differ in who opens the gate.
@@ -1080,15 +1204,24 @@ class WingmanCore(WebSocketUser):
 
         # 6. HUD server
         hud_settings = getattr(self.settings_service.settings, "hud_server", None)
-        if hud_settings and hud_settings.enabled:
+        if hud_settings and hud_settings.enabled and hud_supported():
             await self.set_core_state(
                 CoreState.LOADING_CONFIG,
                 message="Starting HUD server...",
             )
         await self._start_hud_server_if_enabled()
 
-        # 7. Star Citizen log reader
+        # 7. Star Citizen log reader and telemetry
         await self._apply_sc_gamelog_settings(self.settings_service.settings)
+        await self._apply_sc_telemetry_settings(self.settings_service.settings)
+        # For support: "my command is not sent" is often a switch that is off.
+        self.printr.print(
+            star_citizen_summary(
+                self.settings_service.settings,
+                bool(self.secret_keeper.secrets.get("sc_telemetry_passphrase")),
+            ),
+            server_only=True,
+        )
 
     async def _apply_sc_gamelog_settings(self, settings: SettingsConfig):
         enabled = log_reader_on(settings)
@@ -1114,6 +1247,357 @@ class WingmanCore(WebSocketUser):
     # GET /sc-gamelog/status
     async def get_sc_gamelog_status(self) -> ScGameLogStatus:
         return ScGameLogService().status()
+
+    async def _keep_sc_telemetry_passphrase(self, passphrase: str):
+        self.secret_keeper.secrets["sc_telemetry_passphrase"] = passphrase
+        await self.secret_keeper.save()
+
+    async def _telemetry_secret_saved(self, secrets: dict):
+        if ScTelemetryService().running:
+            await self._apply_sc_telemetry_settings(self.settings_service.settings)
+
+    async def _apply_sc_telemetry_settings(self, settings: SettingsConfig):
+        # Switched off by the player: the simulator that stood in for the game stops with it.
+        was_on = ScTelemetryService().enabled
+        if was_on and not telemetry_on(settings) and self._sc_simulator().active:
+            self.printr.print("[SC Telemetry] switched off: the simulator stops too", server_only=True)
+            await self._sc_simulator().set_active(False)
+        await ScTelemetryService().apply_settings(
+            telemetry_on(settings), settings.star_citizen.game_path,
+            port=settings.sc_telemetry.port,
+            update_data=True,
+            passphrase=self.secret_keeper.secrets.get("sc_telemetry_passphrase", ""),
+            actions=settings.sc_telemetry.actions,
+        )
+
+    async def _broadcast_sc_telemetry_status(self, status: ScTelemetryStatus):
+        if self._connection_manager:
+            await self._connection_manager.broadcast(
+                ScTelemetryStateChangedCommand(status=status)
+            )
+
+    # GET /sc-telemetry/status
+    async def get_sc_telemetry_status(self) -> ScTelemetryStatus:
+        return ScTelemetryService().status()
+
+    # GET /sc-telemetry/live
+    def get_sc_telemetry_live(self, raw: bool = False) -> ScTelemetryLive:
+        """The live telemetry view: every value the game sends now, named and formatted. The client asks while
+        the view is open; nothing is computed otherwise."""
+        from services.sc_telemetry.live import view
+
+        service = ScTelemetryService()
+        frame = service.frame()
+        status = service.status()
+        player = service.player_state() or {}
+        contract = service.tracked_contract()
+        if frame is not None and contract and contract.get("details"):
+            # Its details come once per revision; the service keeps them between frames.
+            frame.setdefault("actor", {}).setdefault("state", {})["tracked_contract"] = {
+                "revision": contract["revision"], "details": contract["details"]}
+        return ScTelemetryLive(
+            library_revision=self.cockpit_library.revision,
+            attribution=self._cockpit_attribution(),
+            live=frame is not None,
+            vehicle=status.vehicle,
+            frames=service.frames,
+            age_seconds=service.last_frame_age,
+            groups=view(frame),
+            mode=player.get("mode"),
+            situation=player.get("situation"),
+            activity=player.get("activity") if frame else None,
+            frame=frame if raw else None,
+            **self._sc_cockpit(service),
+        )
+
+    def _sc_cockpit(self, service) -> dict:
+        """The cockpit's Game.log, event log and alerts while the telemetry service reads the game, or the
+        simulator in its place (whose Game.log then is the simulator's)."""
+        from services.sc_gamelog.service import ScGameLogService
+        from services.sc_telemetry.cockpit import from_telemetry, view
+
+        own, alerts = service.cockpit()
+        entries = [from_telemetry(event) for event in service.recent(limit=200)] + own
+        controller = self._sc_simulator()
+        if controller.active:
+            log_state, log_events = controller.gamelog()
+            source = "simulator"
+        else:
+            log = ScGameLogService()
+            log_state, log_events, source = log.state(), log.recent(limit=200), "game"
+        return view(entries, alerts, log_state, log_events, source)
+
+    # GET /sc-telemetry/simulator/live
+    def get_sc_simulator_live(self, raw: bool = False) -> ScTelemetryLive:
+        """The simulator's values now, shaped like the live view, for the cockpit while the game sends nothing.
+        Feeds neither the telemetry service nor the Wingmen; for that the simulator is switched active."""
+        from services.sc_telemetry.live import view as live_view
+        from services.sc_telemetry.situation import Situation, activity
+
+        from services.sc_telemetry.cockpit import view as cockpit_view
+
+        controller = self._sc_simulator()
+        preview = controller.preview()
+        frame = preview["frame"]
+        vehicle = ((frame.get("vehicle") or {}).get("state") or {})
+        entries, alerts = controller.cockpit()
+        log_state, log_events = controller.gamelog()
+        return ScTelemetryLive(
+            library_revision=self.cockpit_library.revision,
+            attribution=self._cockpit_attribution(),
+            live=True,
+            vehicle=vehicle.get("class_name") or None,
+            frames=preview["frames"],
+            age_seconds=0.0,
+            groups=live_view(frame),
+            mode=preview["mode"],
+            situation=preview["situation"],
+            activity=activity(frame, Situation(preview["mode"], preview["situation"])),
+            frame=frame if raw else None,
+            **cockpit_view(entries, alerts, log_state, log_events, "simulator"),
+        )
+
+    # GET /sc-telemetry/preview
+    def get_sc_telemetry_preview(self, mode: str, situation: Optional[str] = None) -> ScTelemetryLive:
+        """Sample values for one mode and situation, shaped like the live game's, for building cockpits without the
+        game (services/sc_telemetry/preview.py). `live` is False: nothing comes from the game."""
+        from services.sc_telemetry import preview
+        from services.sc_telemetry.situation import Situation, activity
+        from services.sc_telemetry.live import view as live_view
+
+        from services.sc_telemetry.cockpit import CockpitWatch, view as cockpit_view
+        from services.sc_telemetry.normalize import normalize
+
+        try:
+            frame = preview.frame(mode, situation)
+            log_state, log_events = preview.gamelog(mode, situation)
+        except ValueError as error:
+            raise HTTPException(404, str(error)) from None
+        vehicle = ((frame.get("vehicle") or {}).get("state") or {})
+        # One frame: the alerts it shows by itself (a missile light, thin air), without the holds of a stream.
+        watch = CockpitWatch()
+        watch.update(normalize(frame), time.time())
+        return ScTelemetryLive(
+            library_revision=self.cockpit_library.revision,
+            attribution=self._cockpit_attribution(),
+            live=False,
+            vehicle=vehicle.get("class_name") or None,
+            frames=0,
+            age_seconds=None,
+            groups=live_view(frame),
+            mode=mode,
+            situation=situation or None,
+            activity=activity(frame, Situation(mode, situation or None)),
+            frame=None,
+            **cockpit_view([], watch.alerts, log_state, log_events, "preview"),
+        )
+
+    def _cockpit_attribution(self) -> bool:
+        from services.attribution import cockpit_attribution
+
+        return cockpit_attribution(self.client_plan, self.is_client_logged_in, self.client_was_signed_in,
+                                   time.monotonic() - self._started_at)
+
+    # GET /cockpit/library
+    def get_cockpit_library(self) -> CockpitLibraryState:
+        """The player's cockpits, the same for every screen that shows them."""
+        revision, data = self.cockpit_library.get()
+        return CockpitLibraryState(revision=revision, data=data)
+
+    # PUT /cockpit/library
+    def save_cockpit_library(self, update: CockpitLibraryUpdate) -> CockpitLibraryState:
+        """Keeps the changed cockpits. 409: another screen changed them since `base_revision`; read them again.
+        Answers without the document, which the caller has."""
+        try:
+            revision = self.cockpit_library.put(update.data, update.base_revision)
+        except Conflict:
+            raise HTTPException(409, "The cockpits changed on another screen") from None
+        except TooLarge:
+            raise HTTPException(413, "The cockpits are too large") from None
+        return CockpitLibraryState(revision=revision, data=None)
+
+    # GET /cockpit/obs
+    async def get_obs_state(self) -> ObsState:
+        """Whether OBS on this computer is ready to take the cockpit."""
+        from services.obs_remote import obs_state
+
+        return await obs_state()
+
+    # POST /cockpit/obs
+    async def send_cockpit_to_obs(self, sources: list[ObsSource]) -> ObsSendResult:
+        """Puts tiles of the cockpit, or all of it, into the current scene of OBS on this computer."""
+        from services.obs_remote import send_to_obs
+
+        try:
+            return await send_to_obs(sources)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    # GET /network/addresses
+    def get_network_addresses(self) -> list[str]:
+        """Where a tablet or a second computer at home reaches this one, the likeliest address first."""
+        return lan_addresses()
+
+    # GET /sc-telemetry/fields
+    def get_sc_telemetry_fields(self) -> list[ScTelemetryCatalogField]:
+        """Every value the live view can show, with its group and names."""
+        from services.sc_telemetry.live import catalog
+
+        return [ScTelemetryCatalogField(id=f["id"], group=f["group"], label=f["label"],
+                                        long_label=f.get("long_label") or f["label"]) for f in catalog()]
+
+    # GET /sc-telemetry/panels
+    def get_sc_telemetry_panels(self) -> list[ScTelemetryPanel]:
+        """Every panel of the live view: for each mode and situation, the groups that matter in their order."""
+        from services.sc_telemetry.situation import panels
+
+        return [ScTelemetryPanel(**panel) for panel in panels()]
+
+    # GET /sc-telemetry/trends
+    def get_sc_telemetry_trends(self, seconds: float = 60) -> ScTelemetryTrends:
+        """The game's debug statistics (frame rate and times, video memory, ping, packet loss, data rates, the
+        server's frame rate, frame times and hitches) over the last `seconds`, at most ten minutes, one sample a
+        second: for a tile that draws a value as a trend. The game sends them only while its option Game Telemetry
+        Debug Info is on; `state` says whether it does."""
+        return ScTelemetryTrends(**ScTelemetryService().performance(seconds))
+
+    def _sc_simulator(self):
+        """The telemetry simulator, which the cockpit switches to instead of the game."""
+        from services.sc_telemetry.simulator_control import controller
+
+        return controller
+
+    # GET /sc-telemetry/simulator
+    def get_sc_simulator(self) -> ScSimulatorStatus:
+        return ScSimulatorStatus(**self._sc_simulator().status())
+
+    # POST /sc-telemetry/simulator
+    async def update_sc_simulator(self, update: ScSimulatorUpdate) -> ScSimulatorStatus:
+        """Starts or stops the simulator in place of the game and moves its play head. With `mode` it first picks
+        the scenario and beat that show that mode and situation and repeats that beat."""
+        controller = self._sc_simulator()
+        try:
+            if update.mode is not None:
+                controller.show(update.mode, update.situation)
+            controller.simulator.update(
+                scenario=update.scenario, playing=update.playing, loop=update.loop, speed=update.speed,
+                beat=update.beat, seek=update.seek, repeat=update.repeat,
+            )
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        if update.active is not None:
+            await controller.set_active(update.active)
+        return ScSimulatorStatus(**controller.status())
+
+    def get_sc_actions(self):
+        return ScTelemetryService().actions()
+
+    async def retry_sc_telemetry(self):
+        await ScTelemetryService().stop()
+        await self._apply_sc_telemetry_settings(self.settings_service.settings)
+
+    async def setup_sc_telemetry(
+        self, environments: Optional[list[str]] = Body(None, embed=True), actions: Optional[bool] = Body(None, embed=True)
+    ) -> list[str]:
+        """Switches Game Telemetry on in the game: writes it into the user.cfg of each game version that lacks it
+        (all installed ones unless named) and returns those versions. A passphrase the game has stays, and Wingman
+        takes it over; `actions` defaults to the setting."""
+        from services.sc_telemetry.setup import OnlyLinks, Setup, set_up_in
+        from services.star_citizen.game_folder import inspect_game_folder
+
+        def log(message: str, color: LogType = LogType.INFO) -> None:
+            self.printr.print(f"[SC Telemetry setup] {message}", color=color, server_only=True)
+
+        settings = self.settings_service.settings
+        if not telemetry_on(settings):
+            log("refused: telemetry is off", LogType.WARNING)
+            raise HTTPException(409, "Enable telemetry first")
+        game_path = settings.star_citizen.game_path
+        if environments is None:
+            folder = inspect_game_folder(game_path)
+            environments = folder.environments
+            log(
+                f"game folder {game_path or '(none set)'}: "
+                + (f"versions {', '.join(environments)}" if environments
+                   else "exists, but holds no game version" if folder.exists else "not found")
+            )
+        if actions is None:
+            actions = settings.sc_telemetry.actions
+        async with self._sc_setup_lock:
+            key = "sc_telemetry_passphrase"
+            previous = self.secret_keeper.secrets.get(key)
+            # Why it runs: the client asks when a version is not set up, or the actions changed.
+            ready = await asyncio.to_thread(set_up_in, game_path)
+            missing = [env for env in environments if env not in ready]
+            log(
+                f"setting up {', '.join(environments) or 'nothing'}: "
+                + (f"not set up yet in {', '.join(missing)}" if missing else "set up already, checking the actions")
+                + f"; actions {'on' if actions else 'off'}"
+            )
+            setup = None
+            try:
+                setup = Setup(game_path, environments, actions, previous or "")
+                await asyncio.to_thread(setup.run)
+                # The one that works stays; the reader also tries what the game's files hold.
+                self.secret_keeper.secrets[key] = previous or setup.secret
+                if not await self.secret_keeper.save():
+                    raise OSError("Cannot save passphrase")
+            except (OSError, ValueError) as error:
+                if previous is None:
+                    self.secret_keeper.secrets.pop(key, None)
+                else:
+                    self.secret_keeper.secrets[key] = previous
+                if setup:
+                    await asyncio.to_thread(setup.rollback)
+                log(f"failed: {error!r}", LogType.ERROR)
+                links = isinstance(error, OnlyLinks)
+                await self.printr.print_async(
+                    "Star Citizen telemetry could not be set up in the game: "
+                    + (f"{error}. Wingman does not write through links." if links
+                       else "check the game folder in Settings > Star Citizen."),
+                    color=LogType.ERROR,
+                )
+                raise HTTPException(
+                    400, str(error) if links else "Check the selected folders and write permissions"
+                ) from error
+            # A linked version may be set up all the same: PTU linked to LIVE reads the file just written there.
+            ready = await asyncio.to_thread(set_up_in, game_path) if setup.linked else []
+        left_out = {env: reason for env, reason in setup.linked.items() if env not in ready}
+        if left_out:
+            await self.printr.print_async(
+                f"Star Citizen telemetry was not set up in {', '.join(left_out)}: {'; '.join(left_out.values())}. "
+                "Wingman does not write through links.",
+                color=LogType.WARNING,
+            )
+        missing = [env for env in missing if env not in left_out]
+        if missing:
+            await self.printr.print_async(
+                f"Star Citizen telemetry set up in {', '.join(missing)}.", color=LogType.INFO
+            )
+        return [env for env in dict.fromkeys(environments) if env not in left_out]
+
+    async def answer_action(self, wingman_name: str, proposal_id: str, approved: bool) -> bool:
+        """The Yes or No button under a Wingman's question. The proposal is claimed here, under its lock, so the
+        button and a spoken answer can never both run it. Running it happens on a thread of its own, like a spoken
+        turn: a command waits and holds keys with blocking sleeps that must not stop Core's loop."""
+        wingman = self._loaded_wingman(wingman_name)
+        claimed = wingman.claim_answer(answer=approved, button=proposal_id) if wingman else None
+        if not claimed:
+            return False
+        _proposal, outcome = claimed
+        if outcome not in (True, False):
+            return False
+
+        def run():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                loop.run_until_complete(wingman.finish_answer(claimed))
+            finally:
+                loop.close()
+
+        threading.Thread(target=run, name="wingman-answer").start()
+        return True
 
     # GET /star-citizen/game-folder
     def check_star_citizen_game_folder(self, path: str) -> StarCitizenGameFolder:
@@ -1147,9 +1631,9 @@ class WingmanCore(WebSocketUser):
         if not hud_settings or not hud_settings.enabled:
             return
 
-        if platform.system() != "Windows":
+        if not hud_supported():
             self.printr.print(
-                "[HUD] Server is only supported on Windows.",
+                f"[HUD] {unsupported_reason()}",
                 color=LogType.WARNING,
                 server_only=True,
             )
@@ -1177,6 +1661,8 @@ class WingmanCore(WebSocketUser):
                     server_only=False,
                 )
                 self._hud_server = None
+            else:
+                await self.hud_service.attach_server(self._hud_server)
         except Exception as e:
             self.printr.print(
                 f"[HUD] Server error: {e}",
@@ -1193,7 +1679,7 @@ class WingmanCore(WebSocketUser):
         should_run = (
             hud_settings is not None
             and hud_settings.enabled
-            and platform.system() == "Windows"
+            and hud_supported()
         )
         is_running = self._hud_server is not None and self._hud_server.is_running
 
@@ -1220,8 +1706,13 @@ class WingmanCore(WebSocketUser):
     async def _stop_hud_server(self):
         """Stop the HUD server if running."""
         if self._hud_server and self._hud_server.is_running:
+            await self.hud_service.detach_server()
             await self._hud_server.stop()
             self._hud_server = None
+
+    async def _broadcast_hud_profiles(self, state) -> None:
+        if self._connection_manager:
+            await self._connection_manager.broadcast(HudProfilesChangedCommand(state=state))
 
     async def _broadcast_loading_status(
         self, message: str, progress: float | None = None
@@ -1334,28 +1825,28 @@ class WingmanCore(WebSocketUser):
         self.audio_player.voice_state = status
         self._run_on_main_loop(self.audio_player.voice_events.publish("changed", status))
 
+    def _settings_bindings(self) -> list[InputBinding]:
+        """The bindings that belong to no wingman: shut up, mute, global PTT."""
+        settings = self.settings_service.settings
+        return [
+            *settings.cancel_tts_bindings,
+            *settings.voice_activation.mute_toggle_bindings,
+            *settings.global_ptt_bindings,
+        ]
+
+    def _all_bindings(self, wingman_configs) -> list[InputBinding]:
+        bindings = list(self._settings_bindings())
+        for wingman_config in wingman_configs:
+            bindings.extend(wingman_config.record_bindings)
+        return bindings
+
     def is_mouse_configured(self, config: Config) -> bool:
-        return any(
-            config.wingmen[wingman].record_mouse_button for wingman in config.wingmen
-        )
+        return input_bindings.uses_mouse(self._all_bindings(config.wingmen.values()))
 
     def is_joystick_configured(self, config: Config) -> bool:
-        is_any_wingman_joystick_configured = any(
-            config.wingmen[wingman].record_joystick_button for wingman in config.wingmen
+        return bool(
+            input_bindings.joystick_configs(self._all_bindings(config.wingmen.values()))
         )
-
-        cancel_tts_joystick_button = getattr(
-            self.settings_service.settings,
-            "cancel_tts_joystick_button",
-            None,
-        )
-
-        is_cancel_tts_joystick_configured = (
-            cancel_tts_joystick_button is not None
-            and cancel_tts_joystick_button.guid is not None
-        )
-
-        return is_any_wingman_joystick_configured or is_cancel_tts_joystick_configured
 
     async def start_joysticks(self):
         # This runs on its own thread, and pygame.init() starts EVERY pygame
@@ -1389,6 +1880,10 @@ class WingmanCore(WebSocketUser):
                     running = False
                 elif event.type == pygame.JOYBUTTONDOWN:
                     joystick_origin = pygame.joystick.Joystick(event.joy)
+                    if self._joystick_recording_active:
+                        # The keys held with the button, taken on the way down:
+                        # they may be let go before the button comes up.
+                        self._joystick_recording_held = list(self.key_events.values())
                     # In recording mode, skip normal press handling
                     if not self._joystick_recording_active:
                         for joystick_config in self._joystick_configs:
@@ -1428,17 +1923,9 @@ class WingmanCore(WebSocketUser):
 
     def _build_joystick_configs(self, config: Config) -> list:
         """Build the list of joystick configs from wingman and settings config."""
-        joystick_configs: list[CommandJoystickConfig] = [
-            config.wingmen[wingman].record_joystick_button
-            for wingman in config.wingmen
-            if config.wingmen[wingman].record_joystick_button
-        ]
-        cancel_tts_joystick_button = getattr(
-            self.settings_service.settings, "cancel_tts_joystick_button", None
+        return input_bindings.joystick_configs(
+            self._all_bindings(config.wingmen.values())
         )
-        if cancel_tts_joystick_button is not None and cancel_tts_joystick_button.guid:
-            joystick_configs.append(cancel_tts_joystick_button)
-        return joystick_configs
 
     async def init_joystick(self, config: Config):
         # Update the configs that the joystick loop reads dynamically
@@ -1539,10 +2026,8 @@ class WingmanCore(WebSocketUser):
         if not self.tower:
             return
 
-        # Check if any wingman has a mouse button configured
-        needs_mouse = any(
-            wingman.get_record_mouse_button() for wingman in self.tower.wingmen
-        )
+        wingman_configs = [wingman.config for wingman in self.tower.wingmen]
+        needs_mouse = input_bindings.uses_mouse(self._all_bindings(wingman_configs))
 
         # Register mouse hook if needed and not already registered
         if needs_mouse and not self._mouse_hook_registered:
@@ -1554,17 +2039,9 @@ class WingmanCore(WebSocketUser):
                 server_only=True,
             )
 
-        # Check if any wingman has a joystick button configured
-        needs_joystick = any(
-            wingman.get_record_joystick_button() for wingman in self.tower.wingmen
+        needs_joystick = bool(
+            input_bindings.joystick_configs(self._all_bindings(wingman_configs))
         )
-
-        # Also check for cancel TTS joystick button in settings
-        cancel_tts_joystick_button = getattr(
-            self.settings_service.settings, "cancel_tts_joystick_button", None
-        )
-        if cancel_tts_joystick_button is not None and cancel_tts_joystick_button.guid:
-            needs_joystick = True
 
         joystick_running = (
             self._joystick_thread is not None and self._joystick_thread.is_alive()
@@ -1590,6 +2067,9 @@ class WingmanCore(WebSocketUser):
             # but keep the thread alive for future recordings.
             self._joystick_configs = []
 
+    async def on_input_bindings_changed(self, _):
+        await self.refresh_input_hooks()
+
     async def on_wingman_config_saved(self, wingman_config):
         """Called when a wingman config is saved. Refreshes input hooks if needed."""
         await self.refresh_input_hooks()
@@ -1600,12 +2080,19 @@ class WingmanCore(WebSocketUser):
 
     async def _initialize_tower(self, config_dir_info: ConfigWithDirInfo):
         if not self.is_client_logged_in:
+            # The config shown is another one now. The old Tower must not
+            # keep answering until the user signs in again.
+            await self.unload_tower()
             self.printr.print(
                 "Client not logged in yet - skipping Tower initialization.",
                 color=LogType.WARNING,
                 server_only=True,
             )
             return
+
+        # The HUD shows this config's profile from now on, before the Wingmen
+        # load (they can take a while, or fail). A load without them shows none.
+        await self.hud_service.channel_loaded(config_dir_info.config_dir.name)
 
         # Broadcast state change - wingmen are being initialized
         await self.set_core_state(CoreState.INITIALIZING_WINGMEN)
@@ -1690,10 +2177,32 @@ class WingmanCore(WebSocketUser):
 
     async def unload_tower(self):
         if self.tower:
-            for wingman in self.tower.wingmen:
-                await wingman.unload()
-            self.tower = None
+            # Detach first: from here on no key, transcript or voice
+            # activation reaches the old wingmen while they unload (each one
+            # may run a memory checkpoint first, which takes a while).
+            tower, self.tower = self.tower, None
             self.config_service.set_tower(None)
+            self.listen_controller.drop_hold()
+            await self.stop_playback()
+            for wingman in tower.wingmen:
+                # One wingman failing to unload must not keep the others,
+                # and their MCP servers, running.
+                try:
+                    await wingman.unload()
+                except Exception as e:
+                    self.printr.print(
+                        f"Unloading {wingman.name} failed: {e}",
+                        color=LogType.WARNING,
+                        server_only=True,
+                    )
+                try:
+                    await wingman.unload_mcps()
+                except Exception as e:
+                    self.printr.print(
+                        f"Closing the MCP servers of {wingman.name} failed: {e}",
+                        color=LogType.WARNING,
+                        server_only=True,
+                    )
 
             # Clear joystick configs so the loop idles, but keep the thread
             # alive. Restarting it on a new thread breaks pygame's DirectInput
@@ -1712,86 +2221,58 @@ class WingmanCore(WebSocketUser):
                 server_only=True,
             )
 
-    def is_hotkey_pressed(self, hotkey: list[int] | str) -> bool:
-        codes = []
-
-        if isinstance(hotkey, str):
-            hotkey_codes = keyboard.parse_hotkey(hotkey)
-            codes = [item[0] for tup in hotkey_codes for item in tup]
-
-        if isinstance(hotkey, list):
-            codes = hotkey
-
-        if not codes:
-            return False
-
-        # check if all hotkey codes are in the key events code list
-        is_pressed = all(code in self.key_events for code in codes)
-
-        return is_pressed
-
     def on_press(
         self, key=None, mouse_button=None, joystick_config: CommandJoystickConfig = None
     ):
-        is_mute_hotkey_pressed = self.is_hotkey_pressed(
-            self.settings_service.settings.voice_activation.mute_toggle_key_codes
-            or self.settings_service.settings.voice_activation.mute_toggle_key
-        )
-        if (
-            self.settings_service.settings.voice_activation.enabled
-            and is_mute_hotkey_pressed
+        settings = self.settings_service.settings
+        held = list(self.key_events)
+        event = {}
+        if key is not None:
+            event["key"] = input_bindings.held_key(key)
+        elif mouse_button is not None:
+            event["mouse_button"] = mouse_button
+        elif joystick_config is not None:
+            event["joystick"] = joystick_config
+        else:
+            return
+
+        if settings.voice_activation.enabled and input_bindings.any_matches(
+            settings.voice_activation.mute_toggle_bindings, held, **event
         ):
             self.listen_controller.toggle_muted()
 
-        is_cancel_tts_hotkey_pressed = self.is_hotkey_pressed(
-            self.settings_service.settings.cancel_tts_key_codes
-            or self.settings_service.settings.cancel_tts_key
-        )
-        if is_cancel_tts_hotkey_pressed:
+        if input_bindings.any_matches(settings.cancel_tts_bindings, held, **event):
             self.ensure_async(self.stop_playback())
 
-        cancel_tts_joystick_button = getattr(
-            self.settings_service.settings, "cancel_tts_joystick_button", None
-        )
-        if (
-            joystick_config
-            and cancel_tts_joystick_button is not None
-            and cancel_tts_joystick_button.guid is not None
-            and cancel_tts_joystick_button.button is not None
-            and joystick_config.guid == cancel_tts_joystick_button.guid
-            and joystick_config.button == cancel_tts_joystick_button.button
-        ):
-            self.ensure_async(self.stop_playback())
+        if not self.tower or self.listen_controller.held_source is not None:
+            return
 
-        if self.tower and self.listen_controller.held_source is None:
-            wingman = None
-            for potential_wingman in self.tower.wingmen:
-                if key:
-                    if potential_wingman.get_record_key() and self.is_hotkey_pressed(
-                        potential_wingman.get_record_key()
-                    ):
-                        wingman = potential_wingman
-                        break
-                if mouse_button:
-                    if potential_wingman.get_record_mouse_button() == mouse_button:
-                        wingman = potential_wingman
-                        break
-                if joystick_config:
-                    if (
-                        potential_wingman.get_record_joystick_button()
-                        == f"{joystick_config.guid}{joystick_config.button}"
-                    ):
-                        wingman = potential_wingman
-                        break
+        # A wingman's own binding first, then the global one that lets the
+        # spoken name pick the wingman. The binding needing more keys wins.
+        candidates = [
+            (binding, wingman)
+            for wingman in self.tower.wingmen
+            for binding in wingman.get_record_bindings()
+        ]
+        candidates += [(binding, ANY_WINGMAN) for binding in settings.global_ptt_bindings]
+        owner = input_bindings.best_match(candidates, held, **event)
+        if owner is None:
+            return
 
-            if wingman:
-                if key:
-                    source = _key_source(key)
-                elif mouse_button:
-                    source = mouse_button
-                else:
-                    source = f"{joystick_config.guid}{joystick_config.button}"
-                self._ptt_down(source, wingman)
+        if key is not None:
+            source = _key_source(key)
+            label = f"key '{key.name}'"
+        elif mouse_button is not None:
+            source = mouse_button
+            label = f"mouse button '{mouse_button}'"
+        else:
+            source = f"{joystick_config.guid}{joystick_config.button}"
+            label = f"joystick button {joystick_config.button}"
+
+        if owner is ANY_WINGMAN:
+            self._global_ptt_down(source, label)
+        else:
+            self._ptt_down(source, owner, label)
 
     def on_release(
         self, key=None, mouse_button=None, joystick_config: CommandJoystickConfig = None
@@ -1810,7 +2291,7 @@ class WingmanCore(WebSocketUser):
 
     # ───────────────── Push-to-talk (key, mouse, joystick, GUI) ───────────────── #
 
-    def _ptt_down(self, source: str, wingman: Wingman) -> None:
+    def _ptt_down(self, source: str, wingman: Wingman, label: str = "") -> None:
         if not self.listen_controller.ptt_down(source, wingman):
             self.printr.print(
                 f"Push-to-talk for {wingman.name} ignored: "
@@ -1819,17 +2300,65 @@ class WingmanCore(WebSocketUser):
                 server_only=True,
             )
             return
+        self._ptt_down_at = time.monotonic()
         self.printr.print(
             f"Recording started ({wingman.name})",
             source_name=wingman.name,
             command_tag=CommandTag.RECORDING_STARTED,
         )
+        if label:
+            # Which input it was: a wingman with a key and a joystick button
+            # whose recordings break off mid-sentence needs to know which one.
+            self.printr.print(
+                f"Push-to-talk for {wingman.name}: {label}",
+                server_only=True,
+            )
+
+    def _global_ptt_down(self, source: str, label: str = "") -> None:
+        """The global push-to-talk key: the spoken name picks the wingman, as
+        with voice activation."""
+        if not self.listen_controller.ptt_down(source, ANY_WINGMAN):
+            self.printr.print(
+                f"Global push-to-talk ignored: "
+                f"'{self.listen_controller.held_source}' still holds the microphone.",
+                color=LogType.WARNING,
+                server_only=True,
+            )
+            return
+        self._ptt_down_at = time.monotonic()
+        if label:
+            self.printr.print(f"Global push-to-talk: {label}", server_only=True)
+        # The default global key is the period, which people also type. A tap
+        # while typing must not flash the recording indicator in the client:
+        # it is announced only once the key is really held.
+        self._global_ptt_announced = False
+        timer = threading.Timer(GLOBAL_PTT_ANNOUNCE_S, self._announce_global_ptt, args=(source,))
+        timer.daemon = True
+        self._global_ptt_timer = timer
+        timer.start()
+
+    def _announce_global_ptt(self, source: str) -> None:
+        # A release cancels this timer, so a key still holding is a real hold.
+        if (
+            self.listen_controller.held_source == source
+            and self.listen_controller.held_wingman is ANY_WINGMAN
+        ):
+            self._global_ptt_announced = True
+            self.printr.print(
+                "Recording started",
+                command_tag=CommandTag.RECORDING_STARTED,
+            )
 
     def _ptt_up(self, source: str) -> None:
         wingman = self.listen_controller.held_wingman
         name = wingman.name if wingman else ""
         if not self.listen_controller.ptt_up(source):
             return
+        if wingman is ANY_WINGMAN:
+            if self._global_ptt_timer:
+                self._global_ptt_timer.cancel()
+            if not self._global_ptt_announced:
+                return
         self.printr.print(
             f"Recording stopped ({name})",
             source_name=name,
@@ -1847,23 +2376,42 @@ class WingmanCore(WebSocketUser):
         """The clip behind a push-to-talk key held no speech."""
         name = wingman.name if wingman else ""
         gate = self.voice_gate
+        if wingman is ANY_WINGMAN and not self._global_ptt_announced:
+            # A period typed somewhere, not a try to talk: the log only.
+            self.printr.print(
+                "Global push-to-talk tapped without speech.", server_only=True
+            )
+            return
         self.printr.print(
             f"Skipped recording ({name}) - no speech detected "
-            f"(level {gate.last_peak:.3f}, best speech score {gate.last_best_score:.2f}, "
+            f"(level {gate.clip_peak:.3f}, best speech score {gate.clip_best_score:.2f}, "
             f"threshold {gate.params.threshold:.2f})",
             color=LogType.WARNING,
             source_name=name,
             command_tag=CommandTag.IGNORED_RECORDING,
         )
+        if time.monotonic() - self._ptt_down_at < SILENT_MIC_MIN_PRESS_S:
+            return
+        audio_input = getattr(self, "audio_input", None)
+        if audio_input and audio_input.reopen_if_silent():
+            self.printr.print(
+                "Your microphone sent only silence, so Wingman reconnected it. "
+                "Please try again. If it stays silent, check your headset's mute switch.",
+                color=LogType.WARNING,
+                source_name=name,
+            )
 
     def on_key(self, key):
+        held = input_bindings.held_key(key)
         if key.event_type == "down":
-            if key.scan_code not in self.key_events:
-                self.key_events[key.scan_code] = key
+            if held in self.key_events:
+                # Auto-repeat of a held key: it would toggle mute again and
+                # again. The binding fired on the first press already.
+                return
+            self.key_events[held] = key
             self.on_press(key=key)
         elif key.event_type == "up":
-            if key.scan_code in self.key_events:
-                del self.key_events[key.scan_code]
+            self.key_events.pop(held, None)
             self.on_release(key=key)
 
     def on_mouse(self, event):
@@ -1906,10 +2454,11 @@ class WingmanCore(WebSocketUser):
         the one whose key was held; None means voice activation, the text picks.
         `during_playback` says a wingman was speaking when this was said."""
         user_activity.heard()
+        heard_at = time.monotonic() - utterance.duration_s
         self.transcription_worker.submit_utterance(
             utterance,
             on_text=lambda text, benchmark: self._on_transcript(
-                text, benchmark, wingman, during_playback
+                text, benchmark, wingman, during_playback, heard_at
             ),
         )
 
@@ -1918,9 +2467,10 @@ class WingmanCore(WebSocketUser):
         client. `wingman` is the one it is meant for; None lets the text pick."""
         if not self.tower:
             return
+        heard_at = time.monotonic()
         self.transcription_worker.submit_file(
             wav_path,
-            on_text=lambda text, benchmark: self._on_transcript(text, benchmark, wingman, False),
+            on_text=lambda text, benchmark: self._on_transcript(text, benchmark, wingman, False, heard_at),
         )
 
     def _on_transcript(
@@ -1929,6 +2479,7 @@ class WingmanCore(WebSocketUser):
         benchmark: BenchmarkResult,
         wingman: Wingman | None,
         during_playback: bool,
+        heard_at: float | None = None,
     ) -> None:
         """On the transcription thread. Three outcomes:
 
@@ -1984,8 +2535,23 @@ class WingmanCore(WebSocketUser):
                 color=LogType.INFO,
             )
             text = stripped
-        target = wingman or self.tower.get_wingman_from_text(text)
+        tower = self.tower
+        if not tower:
+            return
+        if wingman is ANY_WINGMAN:
+            target = self._wingman_for_global_ptt(text, tower)
+        else:
+            target = wingman or tower.get_wingman_from_text(text)
         if not target:
+            return
+        if target not in tower.wingmen:
+            # Said to a wingman of the config the user just switched away
+            # from: its key was held, or its clip was still transcribed.
+            self.printr.print(
+                f"Dropped '{text}': {target.name} is not loaded anymore.",
+                server_only=True,
+                color=LogType.INFO,
+            )
             return
         if playing:
             # Talking on means: skip the rest of the answer.
@@ -1996,12 +2562,48 @@ class WingmanCore(WebSocketUser):
             asyncio.set_event_loop(loop)
             try:
                 loop.run_until_complete(
-                    target.process(transcript=text, transcription_benchmark=benchmark)
+                    target.process(transcript=text, transcription_benchmark=benchmark, heard_at=heard_at)
                 )
             finally:
                 loop.close()
 
         threading.Thread(target=run, name="wingman-process").start()
+
+    def _wingman_for_global_ptt(self, text: str, tower) -> Wingman | None:
+        """Who answers the global push-to-talk key: the wingman named in the
+        first words, else the one with the star, else the one the decision
+        model thinks most likely when it is on. If that call fails, the wingman who
+        answered last. Otherwise nobody: there is no one to guess from."""
+        target = tower.get_addressed_wingman(text) or tower.get_asking_wingman() or tower.get_default_wingman()
+        if target:
+            return target
+        if len(tower.wingmen) == 1:
+            return tower.wingmen[0]
+        self.routing_decision_gate.update_settings(self.settings_service.settings)
+        name = self.routing_decision_gate.pick_wingman(
+            text,
+            [w.config for w in tower.wingmen],
+            recent={w.name: w.conversation.last_exchange() for w in tower.wingmen},
+            last_answer_from=self._last_answer_from,
+        )
+        target = next((w for w in tower.wingmen if w.name == name), None)
+        if target:
+            self.printr.print(f"The decision model picked {target.name} for '{text}'.", server_only=True)
+        elif self.routing_decision_gate.wingman_choice_active:
+            # The decision model is on but the call failed: whoever spoke last is the best guess.
+            target = next((w for w in tower.wingmen if w.name == self._last_answer_from), None)
+            if target:
+                self.printr.print(
+                    f"The decision model gave no answer, {target.name} answered last and gets '{text}'.",
+                    server_only=True,
+                )
+        if not target:
+            self.printr.print(
+                f"Nobody answered '{text}': say a Wingman's name, give one the ⭐ "
+                "or let Fast decisions pick the Wingman.",
+                color=LogType.WARNING,
+            )
+        return target
 
     def _is_stop(self, words: list[str]) -> bool:
         """Whether the whole utterance is a stop command. The phrases are read
@@ -2315,8 +2917,8 @@ class WingmanCore(WebSocketUser):
             return SttTestResult(
                 text="",
                 duration_s=0.0,
-                level=gate.last_peak,
-                best_score=gate.last_best_score,
+                level=gate.clip_peak,
+                best_score=gate.clip_best_score,
                 threshold=gate.params.threshold,
             )
         wav_path = self.transcription_worker.write(utterance)
@@ -2326,8 +2928,8 @@ class WingmanCore(WebSocketUser):
             text=text or "",
             duration_s=utterance.duration_s,
             transcribe_ms=int((time.perf_counter() - started) * 1000),
-            level=gate.last_peak,
-            best_score=gate.last_best_score,
+            level=gate.clip_peak,
+            best_score=gate.clip_best_score,
             threshold=gate.params.threshold,
         )
 
@@ -2376,6 +2978,8 @@ class WingmanCore(WebSocketUser):
         self.listen_controller.set_voice_activation(is_enabled)
 
     async def on_playback_started(self, wingman_name: str):
+        # For a follow-up on the global push-to-talk key that names nobody.
+        self._last_answer_from = wingman_name
         await self.printr.print_async(
             text=f"Playback started ({wingman_name})",
             source_name=wingman_name,
@@ -2383,6 +2987,7 @@ class WingmanCore(WebSocketUser):
         )
 
         self.listen_controller.playback_started()
+        self.hud_service.playback_started(wingman_name)
         if getattr(self, "audio_input", None):
             self.audio_input.set_output_busy(True)
         self._emit_voice_state()
@@ -2404,6 +3009,7 @@ class WingmanCore(WebSocketUser):
         )
 
         self.listen_controller.playback_finished()
+        self.hud_service.playback_finished(wingman_name)
         if getattr(self, "audio_input", None):
             self.audio_input.set_output_busy(False)
         self._emit_voice_state()
@@ -2441,6 +3047,13 @@ class WingmanCore(WebSocketUser):
     def get_startup_errors(self):
         return self.startup_errors
 
+    def _loaded_wingman(self, wingman_name: str):
+        """The loaded Wingman of that name, or None. There is no Tower before
+        sign-in or while the config reloads, and the client may already call."""
+        if not self.tower:
+            return None
+        return self.tower.get_wingman_by_name(wingman_name)
+
     # POST /stop-playback
     async def stop_playback(self):
         await self.audio_player.stop_playback()
@@ -2466,7 +3079,7 @@ class WingmanCore(WebSocketUser):
     async def ask_wingman_conversation_provider(
         self, wingman_name: str, text: str = Body(...)
     ):
-        wingman = self.tower.get_wingman_by_name(wingman_name)
+        wingman = self._loaded_wingman(wingman_name)
 
         if wingman and text:
             if isinstance(wingman, OpenAiWingman):
@@ -2474,13 +3087,14 @@ class WingmanCore(WebSocketUser):
 
                 completion = await wingman.actual_llm_call(messages=messages)
 
-                return completion.choices[0].message.content
+                if completion and completion.choices:
+                    return completion.choices[0].message.content
 
         return None
 
     # POST /generate-image
     async def generate_image(self, text: str, wingman_name: str):
-        wingman = self.tower.get_wingman_by_name(wingman_name)
+        wingman = self._loaded_wingman(wingman_name)
 
         if wingman and text:
             if isinstance(wingman, OpenAiWingman):
@@ -2536,7 +3150,7 @@ class WingmanCore(WebSocketUser):
         wingman_name: str = Form(""),
         images: list[UploadFile] = None,
     ):
-        wingman = self.tower.get_wingman_by_name(wingman_name)
+        wingman = self._loaded_wingman(wingman_name)
         if not wingman or not text:
             return
 
@@ -2547,34 +3161,7 @@ class WingmanCore(WebSocketUser):
                     status_code=422, detail="Maximum 2 images allowed per message."
                 )
 
-            # Resolve the active conversation model ID from the wingman config.
-            # The model lives under the provider-specific sub-config, not features.
-            model_id = ""
-            if hasattr(wingman, "config") and hasattr(wingman.config, "features"):
-                provider = wingman.config.features.conversation_provider
-                cfg = wingman.config
-                if provider == ConversationProvider.OPENAI and cfg.openai:
-                    model_id = cfg.openai.conversation_model or ""
-                elif provider == ConversationProvider.MISTRAL and cfg.mistral:
-                    model_id = cfg.mistral.conversation_model or ""
-                elif provider == ConversationProvider.GROQ and cfg.groq:
-                    model_id = cfg.groq.conversation_model or ""
-                elif provider == ConversationProvider.CEREBRAS and cfg.cerebras:
-                    model_id = cfg.cerebras.conversation_model or ""
-                elif provider == ConversationProvider.GOOGLE and cfg.google:
-                    model_id = cfg.google.conversation_model or ""
-                elif provider == ConversationProvider.OPENROUTER and cfg.openrouter:
-                    model_id = cfg.openrouter.conversation_model or ""
-                elif provider == ConversationProvider.LOCAL_LLM and cfg.local_llm:
-                    model_id = cfg.local_llm.conversation_model or ""
-                elif provider == ConversationProvider.WINGMAN_PRO and cfg.wingman_pro:
-                    model_id = cfg.wingman_pro.conversation_deployment or ""
-                elif provider == ConversationProvider.PERPLEXITY and cfg.perplexity:
-                    pmodel = cfg.perplexity.conversation_model
-                    model_id = pmodel.value if hasattr(pmodel, "value") else str(pmodel)
-                elif provider == ConversationProvider.XAI and cfg.xai:
-                    model_id = cfg.xai.conversation_model or ""
-
+            model_id = conversation_model_id(getattr(wingman, "config", None))
             if model_id:
                 supports_vision = await self.model_metadata_service.supports_vision(model_id)
                 if not supports_vision:
@@ -2583,16 +3170,15 @@ class WingmanCore(WebSocketUser):
                         detail="The configured conversation model does not support vision/images.",
                     )
 
-            processed_images = []
+            image_bytes = []
             for img_file in images:
                 if not validate_image_mime(img_file.content_type or ""):
                     raise HTTPException(
                         status_code=422,
                         detail=f"Unsupported image type: {img_file.content_type}. Allowed: PNG, JPEG, WebP, GIF.",
                     )
-                img_bytes = await img_file.read()
-                b64, mime = process_image(img_bytes)
-                processed_images.append((b64, mime))
+                image_bytes.append(await img_file.read())
+            processed_images = await asyncio.to_thread(process_images, image_bytes)
 
         def run_async_process():
             loop = asyncio.new_event_loop()
@@ -2611,7 +3197,7 @@ class WingmanCore(WebSocketUser):
     async def send_audio_to_wingman(
         self, wingman_name: str, file: UploadFile = File(...)
     ):
-        wingman = self.tower.get_wingman_by_name(wingman_name)
+        wingman = self._loaded_wingman(wingman_name)
         if not wingman:
             return
 
@@ -2630,13 +3216,13 @@ class WingmanCore(WebSocketUser):
     # POST /reset-conversation-history
     async def reset_conversation_history(self, wingman_name: Optional[str] = None):
         if wingman_name:
-            wingman = self.tower.get_wingman_by_name(wingman_name)
+            wingman = self._loaded_wingman(wingman_name)
             if wingman:
                 await wingman.reset_conversation_history()
                 self.printr.toast(
                     f"Conversation history cleared for {wingman_name}.",
                 )
-        else:
+        elif self.tower:
             for wingman in self.tower.wingmen:
                 await wingman.reset_conversation_history()
             self.printr.toast(
@@ -2646,7 +3232,7 @@ class WingmanCore(WebSocketUser):
 
     # POST /condense-conversation
     async def condense_conversation(self, wingman_name: str):
-        wingman = self.tower.get_wingman_by_name(wingman_name)
+        wingman = self._loaded_wingman(wingman_name)
         if not wingman:
             self.printr.toast_warning(
                 f"Cannot summarize: Wingman '{wingman_name}' not found."
@@ -2661,7 +3247,7 @@ class WingmanCore(WebSocketUser):
 
     # GET /wingman-context
     def get_wingman_context(self, wingman_name: str) -> str:
-        wingman = self.tower.get_wingman_by_name(wingman_name)
+        wingman = self._loaded_wingman(wingman_name)
         if not wingman or not hasattr(wingman, "get_last_context"):
             return ""
         return wingman.get_last_context()
@@ -2670,7 +3256,7 @@ class WingmanCore(WebSocketUser):
     def get_wingman_conversation(
         self, wingman_name: str, strip_nulls: bool = True
     ) -> list[dict]:
-        wingman = self.tower.get_wingman_by_name(wingman_name)
+        wingman = self._loaded_wingman(wingman_name)
         if not wingman or not hasattr(wingman, "get_conversation_messages"):
             return []
         return wingman.get_conversation_messages(strip_nulls=strip_nulls)
@@ -2817,7 +3403,12 @@ class WingmanCore(WebSocketUser):
                 only_stale=only_stale, spoken_language_only=True
             )
         )
+        # What this pass leaves for "Precompute all custom voices": voices of
+        # other languages, and on a plain restart those never cloned for this
+        # model. Each is cloned when first used.
+        left_out = len(pocket.list_custom_voices_needing_precompute()) - total
         if not total:
+            self._log_precompute(pocket.model_id, 0, 0, left_out)
             return
         loop = asyncio.get_running_loop()
 
@@ -2834,11 +3425,28 @@ class WingmanCore(WebSocketUser):
         await self.set_core_state(
             CoreState.LOADING_CONFIG, message=f"Preparing voices (0/{total})", progress=0.0
         )
-        await loop.run_in_executor(
+        result = await loop.run_in_executor(
             None,
             lambda: pocket.precompute_custom_voices(
                 progress_cb=progress, only_stale=only_stale, spoken_language_only=True
             ),
+        )
+        self._log_precompute(
+            pocket.model_id, result["succeeded"], result["failed"], left_out
+        )
+
+    def _log_precompute(self, model: str, prepared: int, failed: int, left_out: int) -> None:
+        """One line per start on what the automatic pass cloned, so a log
+        shows whether the voices were ready without counting save lines."""
+        line = f"PocketTTS voices for '{model}': {prepared} prepared"
+        if failed:
+            line += f", {failed} failed"
+        if left_out:
+            line += f", {left_out} left for when they are used (other languages or never cloned)"
+        self.printr.print(
+            line + ".",
+            color=LogType.WARNING if failed else LogType.INFO,
+            server_only=True,
         )
 
     # POST /pocket_tts/preload_voice
@@ -3155,15 +3763,52 @@ class WingmanCore(WebSocketUser):
 
     # GET /models/openrouter
     async def get_openrouter_models(self):
+        # OpenRouter shows its list without a key.
+        return await self._list_provider_models(
+            "OpenRouter",
+            "https://openrouter.ai/api/v1/models",
+            in_use=bool(self._configs_with(ConversationProvider.OPENROUTER)),
+        )
+
+    # GET /models/openrouter/decisions
+    async def get_openrouter_decision_models(self):
+        """The decision models OpenRouter lists. They answer only its System
+        One route, not chat completions, so the main model's list must not
+        offer them and this one offers nothing else."""
+        decision = self.settings_service.settings.decision_model
+        return await self._list_provider_models(
+            "OpenRouter",
+            "https://openrouter.ai/api/v1/models",
+            params={"output_modalities": "decisions"},
+            in_use=decision.enabled and decision.provider == DecisionModelProvider.OPENROUTER,
+        )
+
+    # GET /models/decision-model-server
+    async def get_decision_model_server_models(self) -> list[str]:
+        """The model ids the user's decision model server offers, for the
+        model field. oMLX and local-jev list theirs at /v1/models; a server
+        that does not gets an empty list and the field stays free text."""
+        from providers.decision_model import SERVER_SECRET, server_base_url
+
+        base = server_base_url(self.settings_service.settings.decision_model.server.endpoint)
+        if not base:
+            return []
+        key = self.secret_keeper.secrets.get(SERVER_SECRET, "")
         try:
-            response = requests.get(
-                url="https://openrouter.ai/api/v1/models", timeout=10
+            response = await asyncio.to_thread(
+                requests.get,
+                url=f"{base}/v1/models",
+                headers={"Authorization": f"Bearer {key}"} if key else {},
+                timeout=5,
             )
             response.raise_for_status()
-            content = response.json()
-            return content.get("data", [])
+            return [str(m["id"]) for m in response.json().get("data", []) if m.get("id")]
         except Exception as e:
-            self.printr.toast_error(f"OpenRouter: \n{str(e)}")
+            self.printr.print(
+                f"Decision model server: no model list from {base} ({e})",
+                color=LogType.WARNING,
+                server_only=True,
+            )
             return []
 
     # GET /models/openrouter/endpoints
@@ -3171,114 +3816,106 @@ class WingmanCore(WebSocketUser):
         if not model_id:
             return None
         try:
-            response = requests.get(
+            response = await asyncio.to_thread(
+                requests.get,
                 url=f"https://openrouter.ai/api/v1/models/{model_id}/endpoints",
                 timeout=10,
             )
+            if response.status_code == 404:
+                # Every config names an OpenRouter model, used or not. A retired one is only news to somebody
+                # whose Wingman answers with it: that one has to pick another.
+                if self._uses_openrouter_model(model_id):
+                    self.printr.toast_error(
+                        f"OpenRouter does not offer the model {model_id} (anymore). Please select another one."
+                    )
+                else:
+                    self.printr.print(
+                        f"OpenRouter does not offer the model {model_id} (anymore). No Wingman uses it.",
+                        color=LogType.WARNING,
+                        server_only=True,
+                    )
+                return None
             response.raise_for_status()
             content = response.json()
             result = OpenRouterEndpointResult(**content.get("data", {}))
             return result
         except Exception as e:
-            self.printr.toast_error(f"OpenRouter: \n{str(e)}")
+            report_failed_lookup("OpenRouter", e, in_use=self._uses_openrouter_model(model_id))
             return None
+
+    def _uses_openrouter_model(self, model_id: str) -> bool:
+        return any(
+            config.openrouter.conversation_model == model_id for config in self._configs_with(ConversationProvider.OPENROUTER)
+        )
+
+    def _configs_with(self, provider: ConversationProvider) -> list:
+        """The configs of the Wingmen that answer with this provider."""
+        wingmen = self.tower.wingmen if self.tower else []
+        return [w.config for w in wingmen if w.config.features.conversation_provider == provider]
+
+    async def _list_provider_models(
+        self, provider: str, url: str, secret: Optional[str] = None, params: Optional[dict] = None, in_use: bool = False
+    ) -> list[dict]:
+        """The models a provider lists, for a picker. Empty when they cannot be loaded; who hears about it is decided
+        in services/provider_errors.py."""
+        headers = {}
+        if secret:
+            key = await self.secret_keeper.retrieve(key=secret, requester=provider)
+            if not key:
+                return []  # The client asks for the key.
+            headers["Authorization"] = f"Bearer {key}"
+        try:
+            response = await asyncio.to_thread(requests.get, url=url, params=params, headers=headers, timeout=10)
+            response.raise_for_status()
+            return response.json().get("data", [])
+        except Exception as e:
+            report_failed_lookup(provider, e, in_use=in_use)
+            return []
 
     # GET /models/groq
     async def get_groq_models(self):
-        groq_api_key = await self.secret_keeper.retrieve(key="groq", requester="Groq")
-        try:
-            response = requests.get(
-                url="https://api.groq.com/openai/v1/models",
-                timeout=10,
-                headers={
-                    "Authorization": f"Bearer {groq_api_key}",
-                    "Content-Type": "application/json",
-                },
-            )
-            response.raise_for_status()
-            content = response.json()
-            return content.get("data", [])
-        except Exception as e:
-            self.printr.toast_error(f"Groq: \n{str(e)}")
-            return []
+        return await self._list_provider_models(
+            "Groq",
+            "https://api.groq.com/openai/v1/models",
+            "groq",
+            in_use=bool(self._configs_with(ConversationProvider.GROQ)),
+        )
 
+    # GET /models/cerebras
     async def get_cerebras_models(self):
-        cerebras_api_key = await self.secret_keeper.retrieve(
-            key="cerebras", requester="Cerebras"
+        return await self._list_provider_models(
+            "Cerebras",
+            "https://api.cerebras.ai/v1/models",
+            "cerebras",
+            in_use=bool(self._configs_with(ConversationProvider.CEREBRAS)),
         )
-        try:
-            response = requests.get(
-                url="https://api.cerebras.ai/v1/models",
-                timeout=10,
-                headers={
-                    "Authorization": f"Bearer {cerebras_api_key}",
-                    "Content-Type": "application/json",
-                },
-            )
-            response.raise_for_status()
-            content = response.json()
-            return content.get("data", [])
-        except Exception as e:
-            self.printr.toast_error(f"Cerebras: \n{str(e)}")
-            return []
 
+    # GET /models/xai
     async def get_xai_models(self):
-        xia_api_key = await self.secret_keeper.retrieve(key="xai", requester="XAI")
-        try:
-            response = requests.get(
-                url="https://api.x.ai/v1/models",
-                timeout=10,
-                headers={
-                    "Authorization": f"Bearer {xia_api_key}",
-                    "Content-Type": "application/json",
-                },
-            )
-            response.raise_for_status()
-            content = response.json()
-            return content.get("data", [])
-        except Exception as e:
-            self.printr.toast_error(f"XAI: \n{str(e)}")
-            return []
+        return await self._list_provider_models(
+            "XAI",
+            "https://api.x.ai/v1/models",
+            "xai",
+            in_use=bool(self._configs_with(ConversationProvider.XAI)),
+        )
 
+    # GET /models/mistral
     async def get_mistral_models(self):
-        mistral_api_key = await self.secret_keeper.retrieve(
-            key="mistral", requester="Mistral"
+        return await self._list_provider_models(
+            "Mistral",
+            "https://api.mistral.ai/v1/models",
+            "mistral",
+            in_use=bool(self._configs_with(ConversationProvider.MISTRAL)),
         )
-        try:
-            response = requests.get(
-                url="https://api.mistral.ai/v1/models",
-                timeout=10,
-                headers={
-                    "Authorization": f"Bearer {mistral_api_key}",
-                    "Content-Type": "application/json",
-                },
-            )
-            response.raise_for_status()
-            content = response.json()
-            return content.get("data", [])
-        except Exception as e:
-            self.printr.toast_error(f"Mistral: \n{str(e)}")
-            return []
 
+    # GET /models/openai
     async def get_openai_models(self):
-        openai_api_key = await self.secret_keeper.retrieve(
-            key="openai", requester="OpenAI"
+        return await self._list_provider_models(
+            "OpenAI",
+            "https://api.openai.com/v1/models",
+            "openai",
+            in_use=bool(self._configs_with(ConversationProvider.OPENAI)),
         )
-        try:
-            response = requests.get(
-                url="https://api.openai.com/v1/models",
-                timeout=10,
-                headers={
-                    "Authorization": f"Bearer {openai_api_key}",
-                    "Content-Type": "application/json",
-                },
-            )
-            response.raise_for_status()
-            content = response.json()
-            return content.get("data", [])
-        except Exception as e:
-            self.printr.toast_error(f"OpenAI: \n{str(e)}")
-            return []
 
     async def _fetch_subscription_models(self) -> dict:
         """The whole model list from the backend: chat models and support models.
@@ -3316,7 +3953,13 @@ class WingmanCore(WebSocketUser):
             # A fresh install before the first sign-in. Not an error worth a toast.
             return []
         except Exception as e:
-            self.printr.toast_error(f"Wingman Subscription: \n{str(e)}")
+            # Asked for at every start, also by people who use another provider.
+            report_failed_lookup(
+                "Wingman Subscription",
+                e,
+                in_use=bool(self._configs_with(ConversationProvider.WINGMAN_PRO)),
+                own_key=False,
+            )
             return []
 
     # GET /models/wingman-pro/support
@@ -3363,28 +4006,16 @@ class WingmanCore(WebSocketUser):
         elevenlabs_api_key = await self.secret_keeper.retrieve(
             key="elevenlabs", requester="Elevenlabs"
         )
+        if not elevenlabs_api_key:
+            return []
         try:
             elevenlabs = ElevenLabs(api_key=elevenlabs_api_key, wingman_name="")
 
-            # maxCharacters asks ElevenLabs for the subscription tier, and the
+            # The request limit depends on the subscription tier, and the
             # lookups wait for each other, so all of it runs off the event loop.
-            def load_models():
-                return [
-                    ElevenlabsModel(
-                        name=model.name,
-                        model_id=model.modelID,
-                        description=model.description,
-                        max_characters=model.maxCharacters,
-                        cost_factor=model.costFactor,
-                        supported_languages=model.supportedLanguages,
-                        metadata=model.metadata,
-                    )
-                    for model in elevenlabs.get_available_models()
-                ]
-
-            return await asyncio.to_thread(load_models)
+            return await asyncio.to_thread(elevenlabs.get_models)
         except Exception as e:
-            self.printr.toast_error(f"Elevenlabs: \n{str(e)}")
+            report_failed_lookup("ElevenLabs", e, in_use=True)  # Asked for by its own settings only.
             return []
 
     # GET /models/google
@@ -3392,12 +4023,13 @@ class WingmanCore(WebSocketUser):
         google_api_key = await self.secret_keeper.retrieve(
             key="google", requester="Google"
         )
+        if not google_api_key:
+            return []
         google = GoogleGenAI(api_key=google_api_key)
         try:
-            models = google.get_available_models()
-            return models
+            return await asyncio.to_thread(google.get_available_models)
         except Exception as e:
-            self.printr.toast_error(f"Google: \n{str(e)}")
+            report_failed_lookup("Google", e, in_use=bool(self._configs_with(ConversationProvider.GOOGLE)))
             return []
         finally:
             await google.aclose()
@@ -4040,6 +4672,28 @@ class WingmanCore(WebSocketUser):
                 success=False, provider="parakeet", error=str(e)
             )
 
+    # POST /settings/test/decision-model
+    async def test_decision_model(self) -> TestConnectionResult:
+        """Ask the chosen decision model one yes/no question, the way a turn
+        would, with the provider, model and key saved right now."""
+        from providers.decision_model import DecisionModelClient, noul
+
+        settings = self.settings_service.settings
+        provider = settings.decision_model.provider.value
+        client = DecisionModelClient(settings=settings)
+        result = await asyncio.to_thread(
+            client.decide,
+            {"transcript": "Shields up!"},
+            {"order": noul("The speaker is giving an order.")},
+        )
+        if result.ok and result.answers.get("order"):
+            return TestConnectionResult(success=True, provider=provider)
+        return TestConnectionResult(
+            success=False,
+            provider=provider,
+            error=result.error or "The model answered, but not the question.",
+        )
+
     # POST /settings/test/xvasynth
     async def test_xvasynth(self) -> TestConnectionResult:
         """Test the XVASynth server connection."""
@@ -4306,17 +4960,19 @@ class WingmanCore(WebSocketUser):
             {"role": "user", "content": backstory},
         ]
 
+        # 424, not 500: the provider failed (and actual_llm_call already told
+        # the user why). A 5xx would be reported as a bug in Core.
         try:
             completion = await wingman.actual_llm_call(messages)
         except Exception as e:
             raise HTTPException(
-                status_code=500,
+                status_code=424,
                 detail=f"LLM call failed: {e}",
             )
 
         if not completion or not completion.choices:
             raise HTTPException(
-                status_code=500,
+                status_code=424,
                 detail="Backstory enhancement failed — no response from LLM.",
             )
 
@@ -4327,26 +4983,11 @@ class WingmanCore(WebSocketUser):
                 detail="Backstory enhancement failed — empty response.",
             )
 
-        # Parse JSON response: {"backstory": "...", "summary": "..."}
-        # Strip markdown code fences if the model wrapped the JSON
-        import re as _re
-        import json as _json
-        stripped = result_text.strip()
-        fence_match = _re.match(r"^```(?:json)?\s*\n?([\s\S]*?)\n?```\s*$", stripped)
-        if fence_match:
-            stripped = fence_match.group(1).strip()
-        try:
-            parsed = _json.loads(stripped)
-            enhanced = parsed.get("backstory", result_text)
-            summary = parsed.get("summary", "")
-        except (_json.JSONDecodeError, AttributeError):
-            # Model didn't return valid JSON — use raw text as backstory
-            enhanced = result_text
-            summary = ""
+        enhanced, summary = parse_enhanced_backstory(result_text)
 
         raw_model = getattr(completion, "model", None) or ""
         # Strip date suffixes like "-2025-04-14" for a friendlier display name
-        model_name = _re.sub(r"-\d{4}-\d{2}-\d{2}$", "", raw_model)
+        model_name = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", raw_model)
         usage = getattr(completion, "usage", None)
         prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
         completion_tokens = getattr(usage, "completion_tokens", 0) or 0
@@ -4447,8 +5088,11 @@ class WingmanCore(WebSocketUser):
                     pool, elevenlabs.get_subscription_data
                 )
             return data
-        except ValueError as e:
-            self.printr.toast_error(f"Elevenlabs: \n{str(e)}")
+        except Exception as e:
+            # The audio library asks for it whenever there is a key, whatever the user speaks with.
+            self.printr.print(
+                f"ElevenLabs: could not load the subscription: {e}", color=LogType.WARNING, server_only=True
+            )
 
     async def shutdown(self):
         await self.set_core_state(CoreState.SHUTTING_DOWN)
@@ -4456,6 +5100,11 @@ class WingmanCore(WebSocketUser):
         # Stop HUD Server
         await self._stop_hud_server()
         await ScGameLogService().stop()
+        await ScTelemetryService().stop()
+
+        # The wingmen first: their skills (radio chatter, timers) may still
+        # be synthesizing, and their memory checkpoint needs the models.
+        await self.unload_tower()
 
         if self.settings_service.settings.xvasynth.enable:
             self.stop_xvasynth()
@@ -4464,8 +5113,6 @@ class WingmanCore(WebSocketUser):
 
         # Stop managed llama-server processes
         self.llama_cpp_provider.unload_models()
-
-        await self.unload_tower()
 
         self.printr.print(
             "Core shutdown.",
@@ -4578,7 +5225,8 @@ class WingmanCore(WebSocketUser):
             ...
         ]
 
-        Returns the raw extraction result (facts + summary) without storing anything.
+        Returns the raw extraction result (facts, open entries, episode)
+        without storing anything.
         """
         # No Tower before sign-in: no Wingman to find.
         wingman = self.tower.get_wingman_by_name(wingman_name) if self.tower else None
@@ -4601,7 +5249,7 @@ class WingmanCore(WebSocketUser):
         # facts, but nothing is written.
         facts = svc.get_all(entry_type="fact")
         facts.sort(key=lambda e: e.updated_at)
-        text = svc._checkpoint_input(facts, "", "", transcript)
+        text = svc._checkpoint_input(facts, "", "", transcript, svc.open_entries())
         result = await asyncio.to_thread(
             svc.local_ai_service.support,
             text=text,

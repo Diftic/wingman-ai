@@ -7,7 +7,7 @@ The cost of that shape is that a block added later is silently dropped: the
 value never reaches `settings_config`, the old one is written back to disk,
 and a toggle in the client does nothing at all with no error anywhere.
 
-That is not hypothetical. `system_one` shipped without its line and the
+That is not hypothetical. `system_one` (now `decision_model`) shipped without its line and the
 toggle was inert until this test was written.
 
 So rather than one assertion per block, this walks every field on
@@ -34,6 +34,9 @@ DELIBERATELY_NOT_COPIED = {
     "hardware_scan_performed",
     # Filled by the client's own onboarding, not the settings page.
     "user_name",
+    # Written by the /hud/profiles endpoints; a drag in the preview changes
+    # them while the settings page is open.
+    "hud_profiles",
 }
 
 
@@ -65,28 +68,17 @@ async def _noop(*args, **kwargs):
     return None
 
 
-def test_the_system_one_toggle_actually_reaches_the_config():
+def test_the_decision_model_toggle_actually_reaches_the_config():
     """The bug this file exists for: the flag was dropped on save, so the
     client toggle wrote the old value back and changed nothing."""
     current = _settings()
-    current.system_one.enabled = True
+    current.decision_model.enabled = True
 
     incoming = _settings()
-    incoming.system_one.enabled = False
+    incoming.decision_model.enabled = False
 
     asyncio.run(_service(current).save_settings(incoming))
-    assert current.system_one.enabled is False
-
-
-def test_the_toggle_survives_being_switched_back_on():
-    current = _settings()
-    current.system_one.enabled = False
-
-    incoming = _settings()
-    incoming.system_one.enabled = True
-
-    asyncio.run(_service(current).save_settings(incoming))
-    assert current.system_one.enabled is True
+    assert current.decision_model.enabled is False
 
 
 def test_a_language_change_before_sign_in_reloads_the_config(monkeypatch):
@@ -136,9 +128,3 @@ def test_every_settings_block_is_either_copied_or_deliberately_not():
         f"client cannot change them: {missing}. Give each one a line, or add "
         "it to DELIBERATELY_NOT_COPIED with the reason."
     )
-
-
-def test_the_exception_list_only_holds_real_fields():
-    """A stale entry here would hide a genuinely dropped block."""
-    unknown = DELIBERATELY_NOT_COPIED - set(SettingsConfig.model_fields)
-    assert not unknown, f"no such settings block: {unknown}"

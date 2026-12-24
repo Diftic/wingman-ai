@@ -4,6 +4,7 @@ import string
 import asyncio
 import time
 from typing import TYPE_CHECKING, Optional
+from api.enums import SpeechPriority
 from api.interface import SettingsConfig, SkillConfig
 from skills.skill_base import Skill, tool
 
@@ -181,10 +182,18 @@ class Timer(Skill):
         if not is_known:
             return f"Error: Function '{function_name}' does not exist."
 
-        try:
-            function_arguments = json.loads(function_arguments_json)
-        except json.JSONDecodeError:
-            return "Error: Invalid JSON in function_arguments_json."
+        # Models often send the arguments as an object instead of a JSON string
+        if isinstance(function_arguments_json, dict):
+            function_arguments = function_arguments_json
+        elif not function_arguments_json:
+            function_arguments = {}
+        else:
+            try:
+                function_arguments = json.loads(function_arguments_json)
+            except (json.JSONDecodeError, TypeError):
+                return "Error: Invalid JSON in function_arguments_json."
+        if not isinstance(function_arguments, dict):
+            return "Error: function_arguments_json must be a JSON object."
 
         # set timer
         timer = ActualTimer(
@@ -195,6 +204,7 @@ class Timer(Skill):
             function_name=function_name,
             function_arguments=function_arguments,
         )
+        timer.authorized = self.wingman.player_initiated()
         self.timers[timer.id] = timer
         return f"Timer set with id {timer.id}.\n\n{await self.get_timer_status()}"
 
@@ -262,6 +272,8 @@ class Timer(Skill):
             return f"Timer with id '{str(id)}' not found."
 
         timer = self.timers[id]
+        # Changed by someone else, it no longer carries the player's order for a Star Citizen action.
+        timer.authorized = timer.authorized and self.wingman.player_initiated()
         if delay is not None:
             timer.delay = max(1, int(delay))
         if is_loop is not None:
@@ -289,6 +301,10 @@ class Timer(Skill):
     async def start_timer_worker(self) -> None:
         while self.active:
             await asyncio.sleep(2)
+            if not self.active:
+                # Unloaded during the sleep: a timer due now must not fire
+                # for a wingman that is gone.
+                break
             timers_to_delete = []
             for timer_id, timer in list(self.timers.items()):
                 try:
@@ -319,9 +335,10 @@ class Timer(Skill):
             return
 
         timer = self.timers[timer_id]
-        result = await self.wingman.tools.invoke(
-            timer.function_name, timer.function_arguments
-        )
+        with self.wingman.player_action(timer.authorized):
+            result = await self.wingman.tools.invoke(
+                timer.function_name, timer.function_arguments
+            )
 
         response = result.instant_response or result.response
         if response:
@@ -332,7 +349,7 @@ class Timer(Skill):
             if summary:
                 await self.wingman.conversation.add_assistant(summary)
                 self.log.info(summary)
-                await self.wingman.tts.speak(summary, interrupt=False)
+                await self.wingman.tts.speak(summary, priority=SpeechPriority.EVENT)
 
         if not timer.is_loop or timer.loops == 1:
             # we cant delete it here, because we are iterating over the timers in a separate thread
