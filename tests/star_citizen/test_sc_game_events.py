@@ -1168,3 +1168,71 @@ def test_the_status_tells_the_simulated_injuries_while_the_simulator_stands_in(t
     overview = answers["overview"].lower()
     assert "injuries:" in overview and "torso (minor)" in overview and "(severe)" in overview
     assert "injur" in answers["recent"].lower()
+
+
+def _turn(wingman, events, state=None):
+    """What the model was told to do with the line about these events; state is the log's."""
+    _sources(wingman)
+    wingman.sc_gamelog.state = lambda: state
+
+    async def run():
+        skill = _skill(wingman, react_location=True, react_safety=True, react_mission=True, max_unanswered=0)
+        for event in events:
+            skill._on_event(event)
+        await until(lambda: wingman.said)
+        await skill.unload()
+
+    asyncio.run(run())
+    return wingman.prompts[0][1].split("This time: ", 1)[1]
+
+
+def test_an_armistice_zone_is_a_welcome_and_leaving_it_is_not(monkeypatch):
+    _clocked(monkeypatch)
+    assert "Welcome them" in _turn(FakeWingman(), [_event("armistice_zone", action="entered")])
+    assert "Welcome them" not in _turn(FakeWingman(), [_event("armistice_zone", action="exited")])
+
+
+def test_an_arrival_is_a_welcome_only_where_the_game_declares_an_armistice(monkeypatch):
+    _clocked(monkeypatch)
+    arrival = _event("location_arrived", location_name="Baijini Point")
+    assert "Welcome them" in _turn(FakeWingman(), [arrival], state={"armistice": True})
+    # Nine open contracts rode along on a trip home: an active mission says nothing about the place.
+    elsewhere = _turn(FakeWingman(), [arrival], state={"armistice": False, "active_missions": {"1": {"name": "Job"}}})
+    assert "Welcome them" not in elsewhere and "mission" not in elsewhere
+
+
+def test_landing_in_an_armistice_zone_is_a_welcome_and_a_jump_cut_short_is_not(monkeypatch):
+    _clocked(monkeypatch)
+
+    def turn(event):
+        wingman = FakeWingman()
+        _sources(wingman)
+        wingman.sc_gamelog.state = lambda: {"armistice": True}
+
+        async def run():
+            skill = _skill(wingman, max_unanswered=0)
+            skill._on_telemetry(event)
+            await until(lambda: wingman.said)
+            await skill.unload()
+
+        asyncio.run(run())
+        return wingman.prompts[0][1].split("This time: ", 1)[1]
+
+    assert "Welcome them" in turn(make_event("landed", 1.0))
+    assert "Welcome them" not in turn(make_event("jump_finished", 1.0, aborted=True))
+
+
+def test_finishing_an_objective_to_get_somewhere_is_the_briefing_at_the_mission_s_place(monkeypatch):
+    _clocked(monkeypatch)
+    reached = _turn(FakeWingman(), [_event("objective_complete", objective="Locate Salvage Claim #13190")])
+    assert "place of their mission" in reached and "Do NOT invent" in reached
+    other = _turn(FakeWingman(), [_event("objective_complete", objective="Deliver 4 SCU of medical supplies")])
+    assert "place of their mission" not in other
+
+
+def test_a_contract_is_said_without_what_only_the_mission_board_shows(monkeypatch):
+    from skills.sc_game_events.notifications import detail_for
+
+    data = {"mission_name": "Locate Missing Team <EM4>[150 Rep] [BP]</EM4>"}
+    assert detail_for("mission_accepted", data) == "Locate Missing Team"
+    assert "150 Rep" in detail_for("mission_accepted", data, spoken=False)  # The status tool keeps the board's title.

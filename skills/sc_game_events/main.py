@@ -25,6 +25,7 @@ chat and the HUD, spoken and kept in the conversation.
 
 import asyncio
 import random
+import re
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -134,6 +135,24 @@ Emote = Literal[
 """The gestures the game plays when asked (session on LIVE 5.0, 2026-12-20). It accepts dance, sleep, taunt, wait
 and bow as well and does nothing."""
 
+WELCOME = (
+    "The user has just come to a safe, friendly place. Welcome them there, warmly, "
+    "the way a crewmate glad to be in port would."
+)
+BRIEFING = (
+    "The user has just reached the place of their mission. Get them ready for the work ahead, "
+    "the way a crewmate would before going in. Do NOT invent what waits there."
+)
+"""Said instead of an angle: where the user arrives decides how the line
+sounds. Only on what the game itself reports. "A mission is active and there
+is no armistice" was wrong for 2 to 3 of 7 real arrivals: nine open contracts
+rode along on every trip home (logs of 2026-12-24 to 26)."""
+ARRIVALS = frozenset({"location_arrived", "qt_arrived", "jump_finished", "landed"})
+REACHED = re.compile(r"\s*(go to|travel to|head to|fly to|reach|locate|find)\b", re.IGNORECASE)
+"""An objective that is done by getting there: finishing it is the arrival at
+the mission's place ("Locate Salvage Claim #13190" came 5 s after the jump)."""
+
+
 RECENT_TELEMETRY = 8
 RECENT_EVENTS = 10
 """Lines in the status tool's latest events: short, every tool answer is paid for."""
@@ -177,6 +196,8 @@ class ScGameEvents(Skill):
         """Reactions since the user last said something."""
         self._recent_lines: deque[str] = deque(maxlen=RECENT_LINES)
         self._angle = ""
+        self._moods: dict[str, str] = {}
+        """Reports that wait with a welcome or a briefing instead of an angle."""
         self._waiting: list[tuple[float, str, str | None, bool]] = []
         """Reports not said yet, with the time they came, their routine group
         and whether they lead (LEAD_EVENTS)."""
@@ -340,7 +361,8 @@ class ScGameEvents(Skill):
                 reports.append(message["text"])
         if not reports:
             return
-        self._queue(reports, group, now, lead=event.type in LEAD_EVENTS)
+        mood = self._mood(event.type, event.data)
+        self._queue(reports, group, now, lead=mood == BRIEFING or event.type in LEAD_EVENTS, mood=mood)
 
     def _on_telemetry(self, event) -> None:
         """A telemetry event: one switch per event, a cooldown per event (it
@@ -369,7 +391,9 @@ class ScGameEvents(Skill):
         text = telemetry.report(event)
         if event.type in ONCE_PER_SHIP and (ship := self._ship_key()):
             self._telling[text] = (event.type, ship)
-        self._queue([text], group, now, lead=event.type in LEAD_EVENTS)
+        self._queue(
+            [text], group, now, lead=event.type in LEAD_EVENTS, mood=self._mood(event.type, getattr(event, "data", None) or {})
+        )
 
     def _keep_telemetry(self, event, now: float) -> None:
         """For the status tool, whatever the switches say; once per cooldown,
@@ -412,7 +436,26 @@ class ScGameEvents(Skill):
         if self._told_for_ship.get("engines_damaged") == self._ship_key():
             del self._told_for_ship["engines_damaged"]
 
-    def _queue(self, reports: list[str], group: str | None, now: float, lead: bool = False) -> None:
+    def _mood(self, kind: str, data: dict) -> str | None:
+        """A welcome where the game declares an armistice, a briefing where an
+        objective was to get there; None for everything else."""
+        if kind == "objective_complete" and REACHED.match(str(data.get("objective") or "")):
+            return BRIEFING
+        if kind == "armistice_zone":
+            return WELCOME if data.get("action") == "entered" else None
+        if kind in ARRIVALS and not data.get("aborted") and (self.wingman.sc_gamelog.state() or {}).get("armistice"):
+            return WELCOME
+        return None
+
+    def _queue(
+        self, reports: list[str], group: str | None, now: float, lead: bool = False, mood: str | None = None
+    ) -> None:
+        for report in reports:
+            # The newest decides: the same report may wait again in another place.
+            if mood:
+                self._moods[report] = mood
+            else:
+                self._moods.pop(report, None)
         self._waiting = (self._waiting + [(now, r, group, lead) for r in reports])[-MAX_WAITING:]
         # One reaction at a time and never over the Wingman's voice. What comes
         # meanwhile waits and goes into the next line while it is still fresh:
@@ -508,6 +551,9 @@ class ScGameEvents(Skill):
     async def _phrase(self, reports: list[str]) -> str:
         language = self.wingman.language.name
         self._angle = random.choice([a for a in ANGLES if a != self._angle])
+        # The first report is the news, so its mood is the line's.
+        moods = [mood for report in reports if (mood := self._moods.pop(report, None))]
+        turn = moods[0] if moods else self._angle
         system = PROMPT_FILE.read_text(encoding="utf-8").format(
             name=self.wingman.name,
             # Whole: the client already holds it to 2048 tokens.
@@ -538,7 +584,7 @@ class ScGameEvents(Skill):
         # The angle goes right before the answer, not into the system prompt: a
         # long backstory with its own "always end with a jab" rules outweighs it
         # there, and a system prompt that stays the same can be cached.
-        text = "\n\n".join(parts) + f"\n\nThis time: {self._angle}\nYour sentence, in {language}:"
+        text = "\n\n".join(parts) + f"\n\nThis time: {turn}\nYour line, in {language}:"
         if self.wingman.local_ai.available:
             line = await self.wingman.local_ai.generate(
                 text, system=system, preset=SamplingPreset.CREATIVE

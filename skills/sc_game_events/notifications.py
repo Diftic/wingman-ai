@@ -13,6 +13,7 @@ All clocks are caller supplied monotonic seconds, separate from log timestamps.
 """
 
 import math
+import re
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 
@@ -219,6 +220,22 @@ _WITHOUT_DETAIL = {"at": "", "to": "", "from": "", "of": "", "boarded": "boarded
 """How a wording that waits for its detail ends when the event has none."""
 
 
+_MISSION_KINDS = frozenset({
+    "mission_accepted", "mission_complete", "mission_failed", "mission_withdrawn",
+    "contract_shared", "contract_available", "reward_earned",
+})
+_BOARD_MARKUP = re.compile(r"<[^>]*>|\[[^\]]*\]")
+
+
+def _as_said(name) -> str:
+    """A contract's title without what only the mission board shows:
+    "Locate Missing Team <EM4>[150 Rep]</EM4>" was read out as "Locate Missing
+    Team EM4 150 Rep EM4" (play session 2026-12-26)."""
+    if not isinstance(name, str):
+        return ""
+    return _literal(" ".join(_BOARD_MARKUP.sub(" ", name).split()))
+
+
 def detail_for(kind: str, data: dict, *, spoken: bool = True) -> str:
     """The detail after the wording. An injury keeps its severity and tier (a
     bare body part made the model invent "critical failure"); the unresolved
@@ -231,6 +248,8 @@ def detail_for(kind: str, data: dict, *, spoken: bool = True) -> str:
         return text + (f", tier {tier} treatment" if tier else "")
     if kind == "location_change":
         return "" if spoken else _literal(data.get("location"))
+    if spoken and kind in _MISSION_KINDS and (title := _as_said(data.get("mission_name"))):
+        return title
     return next((value for field in _DETAIL_FIELDS[kind] if (value := _literal(data.get(field)))), "")
 
 
